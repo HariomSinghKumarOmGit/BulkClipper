@@ -116,12 +116,14 @@ def run_folder_system(
     music_cfg = cfg.get("music", {})
     universal_vol = volume if volume is not None else music_cfg.get("volume", s_cfg.get("vol", 0.12))
     universal_video_vol = float(cfg.get("audio", {}).get("video_volume", 1.0))
+    universal_video_speed = float(cfg.get("audio", {}).get("video_speed", 1.0))
 
     print("\n" + "=" * 65)
     print(f"📂 1-CLICK FOLDER AUTO-RUN: {folder.name}")
     print(f"⚙️  Using Saved Config: Shorts [{shorts_ratio}], Videos [{v_cfg['ratio_val']}]")
     print(f"💬 Caption Style      : {caption_style} | Font: {font_name} ({font_size}pt) | Border: {caption_border}")
     print(f"🔊 Main Video Sound   : {int(round(universal_video_vol * 100))}% ({universal_video_vol:.2f}x)")
+    print(f"⚡ Main Video Speed   : {universal_video_speed:.2f}x")
     print(f"🎵 Background Music   : Universal Volume {int(round(universal_vol * 100))}%")
     print("=" * 65)
 
@@ -231,6 +233,7 @@ def run_folder_system(
             music_path=str(audio_path) if audio_path else None,
             music_volume=clip_vol,
             video_volume=universal_video_vol,
+            video_speed=universal_video_speed,
             start_sec=entry["start_sec"],
             duration_sec=dur,
             use_hw_accel=True,

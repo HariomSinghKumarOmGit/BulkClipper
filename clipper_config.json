@@ -37,11 +37,12 @@
   "audio": {
     "enabled": true,
     "path": "",
-    "video_volume": 1.65
+    "video_volume": 1.65,
+    "video_speed": 1.25
   },
   "subtitles": {
     "enabled": true,
-    "path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/🔴PLAYING GTA 6 EARLY ACCESS GAMEPLAY GET IN HERE!.en-orig.srt",
+    "path": "",
     "style": "⚪ Classic Crisp White (Bold Black Border)",
     "font": "Kohinoor Devanagari",
     "size": "14pt (Tiny)",
@@ -56,8 +57,13 @@
     "volume": 0.10999999999999999
   },
   "skip_existing": false,
+  "collapsed_sections": {
+    "sec1": true,
+    "sec2": true,
+    "sec3": false
+  },
   "youtube_config": {
-    "enabled": true,
+    "enabled": false,
     "auto_captions": true,
     "noise_removal": true,
     "noise_intensity": "Low",

@@ -48,6 +48,7 @@ from yt_downloader import (
     YouTubeDownloader, DOWNLOADS_DIR, AUDIO_DOWNLOADS_DIR,
     cleanup_expired_youtube_videos, DEFAULT_EXPIRY_DAYS
 )
+from yt_queue import YouTubeQueuePanel
 
 # Set appearance and theme
 ctk.set_appearance_mode("Dark")
@@ -153,6 +154,7 @@ class StudioClipperApp(ctk.CTk):
         self.shorts_config = saved_cfg["shorts_config"]
         self.videos_config = saved_cfg["videos_config"]
         self.active_mode = saved_cfg.get("active_mode", "shorts")
+        self.last_edit_mode = self.active_mode if self.active_mode in ("shorts", "videos") else "shorts"
 
         # YouTube Integration State (Revealed inside Shorts & Videos when toggle is ON)
         yt_cfg = saved_cfg.get("youtube_config", {})
@@ -182,7 +184,7 @@ class StudioClipperApp(ctk.CTk):
         self.after(3600000, self._periodic_yt_cleanup)
 
         # Active mode profile (Sections 1 & 2)
-        active_cfg = self.shorts_config if self.active_mode == "shorts" else self.videos_config
+        active_cfg = self.shorts_config if self.last_edit_mode == "shorts" else self.videos_config
         self.current_ratio = active_cfg["ratio_val"]
         self.current_scale = active_cfg["scale"]
         self.current_pos_x = active_cfg["pos_x"]
@@ -201,6 +203,8 @@ class StudioClipperApp(ctk.CTk):
         self.saved_audio_enabled = audio_cfg.get("enabled", True)
         self.saved_audio_path = audio_cfg.get("path", "")
         self.current_video_vol = float(audio_cfg.get("video_volume", 1.0))
+        self.current_video_speed = float(audio_cfg.get("video_speed", 1.0))
+        self._pending_slider_speed = self.current_video_speed
 
         # Universal Sections 3 (Subtitles) & 4 (Music & Volume)
         sub_cfg = saved_cfg.get("subtitles", {})
@@ -222,6 +226,8 @@ class StudioClipperApp(ctk.CTk):
         self.current_vol = music_cfg.get("volume", active_cfg.get("vol", 0.12))
 
         self.saved_skip_existing = saved_cfg.get("skip_existing", True)
+        self.collapsed_sections: Dict[str, bool] = dict(saved_cfg.get("collapsed_sections", {}))
+        self._collapsible_registry: Dict[str, Dict[str, Any]] = {}
 
         self.preview_mode = "reel"
         self.is_rendering = False
@@ -304,7 +310,7 @@ class StudioClipperApp(ctk.CTk):
         self.btn_mode_shorts = ctk.CTkButton(
             pill_box,
             text="Shorts",
-            width=82,
+            width=66,
             height=30,
             corner_radius=14,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -318,7 +324,7 @@ class StudioClipperApp(ctk.CTk):
         self.btn_mode_videos = ctk.CTkButton(
             pill_box,
             text="Videos",
-            width=82,
+            width=66,
             height=30,
             corner_radius=14,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -329,11 +335,25 @@ class StudioClipperApp(ctk.CTk):
         )
         self.btn_mode_videos.pack(side="left", padx=2, pady=2)
 
+        self.btn_mode_queue = ctk.CTkButton(
+            pill_box,
+            text="Queue",
+            width=66,
+            height=30,
+            corner_radius=14,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="transparent",
+            text_color="#94a3b8",
+            hover_color="#242c3d",
+            command=lambda: self._switch_mode("queue")
+        )
+        self.btn_mode_queue.pack(side="left", padx=2, pady=2)
+
         # 1-Click Folder Button
         self.btn_1click_folder = ctk.CTkButton(
             mode_card,
             text="⚡ 1-Click",
-            width=80,
+            width=76,
             height=30,
             corner_radius=15,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -349,7 +369,7 @@ class StudioClipperApp(ctk.CTk):
         self.btn_youtube_toggle = ctk.CTkButton(
             mode_card,
             text="▶ YouTube ON" if self.yt_enabled else "▶ YouTube OFF",
-            width=114,
+            width=106,
             height=30,
             corner_radius=15,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -370,9 +390,12 @@ class StudioClipperApp(ctk.CTk):
         self._build_yt_tools_card()
 
         # 1. Source Video Selection
-        self.sec1_label = self._create_section_label(self.clipper_container, "1. Source Video (.mp4, .mov, .mkv)")
+        self.sec1_label, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec1", "1. Source Video (.mp4, .mov, .mkv)"
+        )
         if self.yt_enabled:
             self.yt_tools_card.pack(fill="x", pady=(0, 14), before=self.sec1_label)
+        self._sec1_start_idx = len(self.clipper_container.winfo_children())
         
         vid_box = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         vid_box.pack(fill="x", pady=(0, 6))
@@ -519,6 +542,167 @@ class StudioClipperApp(ctk.CTk):
         )
         self.video_vol_hint.pack(anchor="w", padx=10, pady=(0, 8))
 
+        # --- Main Video Speed (Section 1, Universal: Shorts & Videos) ---
+        self.vid_speed_frame = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
+        self.vid_speed_frame.pack(fill="x", pady=(0, 10), padx=2)
+
+        vid_speed_header = ctk.CTkFrame(self.vid_speed_frame, fg_color="transparent")
+        vid_speed_header.pack(fill="x", padx=10, pady=(8, 4))
+
+        self.video_speed_label_var = ctk.StringVar(value=self._format_video_speed_label(self.current_video_speed))
+        self.video_speed_label = ctk.CTkLabel(
+            vid_speed_header,
+            textvariable=self.video_speed_label_var,
+            font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.video_speed_label.pack(side="left")
+
+        btn_spd_preset_box = ctk.CTkFrame(vid_speed_header, fg_color="transparent")
+        btn_spd_preset_box.pack(side="right")
+
+        self.btn_vspd_175 = ctk.CTkButton(
+            btn_spd_preset_box,
+            text="1.75x",
+            width=44,
+            height=22,
+            font=ctk.CTkFont(size=11),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            command=lambda: self._apply_video_speed(1.75, source="preset")
+        )
+        self.btn_vspd_175.pack(side="right", padx=(4, 0))
+
+        self.btn_vspd_150 = ctk.CTkButton(
+            btn_spd_preset_box,
+            text="1.5x",
+            width=42,
+            height=22,
+            font=ctk.CTkFont(size=11),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            command=lambda: self._apply_video_speed(1.5, source="preset")
+        )
+        self.btn_vspd_150.pack(side="right", padx=(4, 0))
+
+        self.btn_vspd_125 = ctk.CTkButton(
+            btn_spd_preset_box,
+            text="1.25x",
+            width=44,
+            height=22,
+            font=ctk.CTkFont(size=11),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            command=lambda: self._apply_video_speed(1.25, source="preset")
+        )
+        self.btn_vspd_125.pack(side="right", padx=(4, 0))
+
+        self.btn_vspd_100 = ctk.CTkButton(
+            btn_spd_preset_box,
+            text="1.0x",
+            width=44,
+            height=22,
+            font=ctk.CTkFont(size=11),
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=lambda: self._apply_video_speed(1.0, source="preset")
+        )
+        self.btn_vspd_100.pack(side="right", padx=(4, 0))
+
+        self.btn_vspd_050 = ctk.CTkButton(
+            btn_spd_preset_box,
+            text="0.5x",
+            width=42,
+            height=22,
+            font=ctk.CTkFont(size=11),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            command=lambda: self._apply_video_speed(0.5, source="preset")
+        )
+        self.btn_vspd_050.pack(side="right")
+
+        vid_speed_ctrl = ctk.CTkFrame(self.vid_speed_frame, fg_color="transparent")
+        vid_speed_ctrl.pack(fill="x", padx=10, pady=(2, 4))
+
+        self.btn_vspd_minus = ctk.CTkButton(
+            vid_speed_ctrl,
+            text="-",
+            width=32,
+            height=28,
+            font=ctk.CTkFont(size=16, weight="bold"),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            corner_radius=6
+        )
+        self.btn_vspd_minus.pack(side="left", padx=(0, 6))
+
+        self.video_speed_slider = ctk.CTkSlider(
+            vid_speed_ctrl,
+            from_=0.1,
+            to=3.0,
+            number_of_steps=58,
+            command=self._on_video_speed_slider_drag
+        )
+        self.video_speed_slider.set(max(0.1, min(3.0, self.current_video_speed)))
+        self.video_speed_slider.pack(side="left", fill="x", expand=True)
+        self.video_speed_slider.bind("<ButtonRelease-1>", self._on_video_speed_slider_release, add="+")
+
+        self.btn_vspd_plus = ctk.CTkButton(
+            vid_speed_ctrl,
+            text="+",
+            width=32,
+            height=28,
+            font=ctk.CTkFont(size=16, weight="bold"),
+            fg_color="#2b3245",
+            hover_color="#3b445c",
+            corner_radius=6
+        )
+        self.btn_vspd_plus.pack(side="right", padx=(6, 0))
+
+        self._attach_button_repeat(self.btn_vspd_minus, self._video_speed_step_minus)
+        self._attach_button_repeat(self.btn_vspd_plus, self._video_speed_step_plus)
+        self._disable_slider_scroll(self.video_speed_slider, self.left_frame)
+
+        # Custom speed entry box
+        custom_spd_row = ctk.CTkFrame(self.vid_speed_frame, fg_color="transparent")
+        custom_spd_row.pack(fill="x", padx=10, pady=(2, 4))
+
+        ctk.CTkLabel(
+            custom_spd_row,
+            text="Custom Speed (e.g. 0.75, 1.25, 2.5, 4.0):",
+            font=ctk.CTkFont(size=11),
+            text_color="#cbd5e1"
+        ).pack(side="left")
+
+        self.btn_apply_custom_speed = ctk.CTkButton(
+            custom_spd_row,
+            text="Apply",
+            width=58,
+            height=24,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#4f46e5",
+            hover_color="#4338ca",
+            command=self._apply_custom_video_speed
+        )
+        self.btn_apply_custom_speed.pack(side="right", padx=(6, 0))
+
+        self.custom_speed_entry = ctk.CTkEntry(
+            custom_spd_row,
+            width=82,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            placeholder_text="e.g. 1.25"
+        )
+        self.custom_speed_entry.pack(side="right")
+        self.custom_speed_entry.bind("<Return>", lambda e: self._apply_custom_video_speed())
+
+        self.video_speed_hint = ctk.CTkLabel(
+            self.vid_speed_frame,
+            text="💡 Applies to all clips (Shorts & Videos). <1.0x, 2.0x–3.0x, or Custom asks confirmation.",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8"
+        )
+        self.video_speed_hint.pack(anchor="w", padx=10, pady=(0, 8))
+
         # Audio Pairing controls (for videos downloaded without high-quality audio)
         audio_sub_frame = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
         audio_sub_frame.pack(fill="x", pady=(0, 14), padx=2)
@@ -576,8 +760,35 @@ class StudioClipperApp(ctk.CTk):
         )
         self.btn_quick_combine.pack(side="right")
 
+        # Make Section 1 sub-cards & Section 1 itself collapsible
+        self._make_card_collapsible(
+            self.vid_vol_frame,
+            "vid_vol",
+            "🔊 Main Video Sound",
+            vid_vol_header,
+            [vid_vol_ctrl, self.video_vol_hint],
+        )
+        self._make_card_collapsible(
+            self.vid_speed_frame,
+            "vid_speed",
+            "⚡ Main Video Speed",
+            vid_speed_header,
+            [vid_speed_ctrl, custom_spd_row, self.video_speed_hint],
+        )
+        self._make_card_collapsible(
+            audio_sub_frame,
+            "audio_pair",
+            "🎵 Combine High-Quality Audio",
+            audio_header_box,
+            [audio_box, audio_action_box],
+        )
+        self._register_section_body("sec1", self.clipper_container.winfo_children()[self._sec1_start_idx:])
+
         # 2. Aspect Ratio & Crop Positioning
-        self.section_2_label = self._create_section_label(self.clipper_container, "2. Aspect Ratio & Crop Framing (📱 Shorts)")
+        _, self.section_2_label = self._create_collapsible_section_header(
+            self.clipper_container, "sec2", "2. Aspect Ratio & Crop Framing (📱 Shorts)"
+        )
+        self._sec2_start_idx = len(self.clipper_container.winfo_children())
 
         self.ratio_segmented = ctk.CTkSegmentedButton(
             self.clipper_container,
@@ -1008,8 +1219,13 @@ class StudioClipperApp(ctk.CTk):
         ctk.CTkButton(fade_presets_row, text="Deep (65%)", height=24, font=ctk.CTkFont(size=10), fg_color="#2b3245", hover_color="#3b445c", command=lambda: self._set_fade_preset(0.65, 1.0, 1.6, 0.0)).pack(side="left", expand=True, fill="x", padx=(0, 3))
         ctk.CTkButton(fade_presets_row, text="Max Spread (85%)", height=24, font=ctk.CTkFont(size=10), fg_color="#2b3245", hover_color="#3b445c", command=lambda: self._set_fade_preset(0.85, 1.0, 2.0, 0.0)).pack(side="left", expand=True, fill="x")
 
+        self._register_section_body("sec2", self.clipper_container.winfo_children()[self._sec2_start_idx:])
+
         # 3. Subtitles & Captions / Lyrics
-        self._create_section_label(self.clipper_container, "3. Subtitles & Lyrics (.srt, .ass, .lrc)")
+        self._create_collapsible_section_header(
+            self.clipper_container, "sec3", "3. Subtitles & Lyrics (.srt, .ass, .lrc)"
+        )
+        self._sec3_start_idx = len(self.clipper_container.winfo_children())
         
         self.sub_switch_var = ctk.BooleanVar(value=self.saved_sub_enabled)
         self.sub_switch = ctk.CTkSwitch(
@@ -1269,8 +1485,13 @@ class StudioClipperApp(ctk.CTk):
         )
         self.btn_flow_overflow.pack(side="left")
 
+        self._register_section_body("sec3", self.clipper_container.winfo_children()[self._sec3_start_idx:])
+
         # 4. Background Music & Ducking (.mp3, .wav, .m4a)
-        self._create_section_label(self.clipper_container, "4. Background Music & Ducking (.mp3, .wav, .m4a)")
+        self._create_collapsible_section_header(
+            self.clipper_container, "sec4", "4. Background Music & Ducking (.mp3, .wav, .m4a)"
+        )
+        self._sec4_start_idx = len(self.clipper_container.winfo_children())
 
         self.music_switch_var = ctk.BooleanVar(value=self.saved_music_enabled)
         self.music_switch = ctk.CTkSwitch(
@@ -1302,13 +1523,16 @@ class StudioClipperApp(ctk.CTk):
         yt_music_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8, border_width=1, border_color="#2c3344")
         yt_music_card.pack(fill="x", pady=(4, 10))
 
+        yt_m_hdr_row = ctk.CTkFrame(yt_music_card, fg_color="transparent")
+        yt_m_hdr_row.pack(fill="x", padx=10, pady=(6, 4))
+
         yt_m_hdr = ctk.CTkLabel(
-            yt_music_card,
+            yt_m_hdr_row,
             text="⬇️ Download Music from YouTube (Optional)",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#94a3b8"
         )
-        yt_m_hdr.pack(anchor="w", padx=10, pady=(6, 4))
+        yt_m_hdr.pack(side="left", anchor="w")
 
         murl_row = ctk.CTkFrame(yt_music_card, fg_color="transparent")
         murl_row.pack(fill="x", padx=10, pady=(0, 6))
@@ -1413,8 +1637,20 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_vol_plus, self._vol_step_plus)
         self._disable_slider_scroll(self.vol_slider, self.left_frame)
 
+        self._make_card_collapsible(
+            yt_music_card,
+            "yt_music",
+            "⬇️ Download Music from YouTube",
+            yt_m_hdr_row,
+            [murl_row, self.yt_music_status_label],
+        )
+        self._register_section_body("sec4", self.clipper_container.winfo_children()[self._sec4_start_idx:])
+
         # 5. Preview & Render Actions
-        self._create_section_label(self.clipper_container, "5. Render Controls")
+        self._create_collapsible_section_header(
+            self.clipper_container, "sec5", "5. Render Controls"
+        )
+        self._sec5_start_idx = len(self.clipper_container.winfo_children())
 
         offset_box = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         offset_box.pack(fill="x", pady=(0, 10))
@@ -1446,6 +1682,8 @@ class StudioClipperApp(ctk.CTk):
         )
         self.btn_multi_preview.pack(fill="x", pady=(0, 10))
 
+        self._register_section_body("sec5", self.clipper_container.winfo_children()[self._sec5_start_idx:])
+
         # Bottom scroll clearance spacer (ensures full visibility of buttons when scrolling to bottom)
         ctk.CTkFrame(self.clipper_container, height=36, fg_color="transparent").pack(fill="x", pady=(0, 10))
 
@@ -1461,6 +1699,7 @@ class StudioClipperApp(ctk.CTk):
 
         self.tab_preview = self.right_tabs.add("Crop Framing & Preview")
         self.tab_batch = self.right_tabs.add("✂️ Batch Auto-Clipper")
+        self.tab_queue = self.right_tabs.add("📋 YouTube Queue")
 
         # --- TAB 1: PREVIEW & HEADLESS WHOLE VIDEO ---
         self._create_section_label(self.tab_preview, "Visual Crop Framing (Live Preview)")
@@ -1691,10 +1930,176 @@ class StudioClipperApp(ctk.CTk):
 
         self._on_batch_text_changed()
 
+        # --- TAB 3: YOUTUBE QUEUE ---
+        self.queue_panel = YouTubeQueuePanel(self.tab_queue, self)
+        self.queue_panel.pack(fill="both", expand=True)
+
+        if self.active_mode == "queue":
+            self.btn_mode_queue.configure(fg_color="#cbd5e1", text_color="#0f172a", hover_color="#e2e8f0")
+            self.btn_mode_shorts.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+            self.btn_mode_videos.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+            self.right_tabs.set("📋 YouTube Queue")
+        elif self.active_mode == "videos":
+            self.btn_mode_videos.configure(fg_color="#cbd5e1", text_color="#0f172a", hover_color="#e2e8f0")
+            self.btn_mode_shorts.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+            self.btn_mode_queue.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+
     def _create_section_label(self, parent, text: str):
         lbl = ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=13, weight="bold"))
         lbl.pack(anchor="w", pady=(6, 4))
         return lbl
+
+    def _create_collapsible_section_header(self, parent, key: str, title: str):
+        wrapper = ctk.CTkFrame(parent, fg_color="transparent")
+        wrapper.pack(fill="x", pady=(6, 4))
+
+        header_row = ctk.CTkFrame(wrapper, fg_color="transparent")
+        header_row.pack(fill="x")
+
+        title_lbl = ctk.CTkLabel(header_row, text=title, font=ctk.CTkFont(size=13, weight="bold"))
+        title_lbl.pack(side="left", anchor="w")
+
+        btn_hide = ctk.CTkButton(
+            header_row,
+            text="Hide",
+            width=46,
+            height=20,
+            font=ctk.CTkFont(size=10),
+            fg_color="#1e293b",
+            hover_color="#334155",
+            text_color="#94a3b8",
+            corner_radius=6,
+            command=lambda k=key: self._set_collapsed(k, True),
+        )
+        btn_hide.pack(side="right")
+
+        collapsed_bar = ctk.CTkButton(
+            wrapper,
+            text=f"▸ {title}  •  Click to expand",
+            height=26,
+            anchor="w",
+            font=ctk.CTkFont(size=12),
+            fg_color="#151924",
+            hover_color="#1e2433",
+            text_color="#94a3b8",
+            corner_radius=6,
+            command=lambda k=key: self._set_collapsed(k, False),
+        )
+
+        self._collapsible_registry[key] = {
+            "type": "section",
+            "wrapper": wrapper,
+            "header_row": header_row,
+            "title_lbl": title_lbl,
+            "collapsed_bar": collapsed_bar,
+            "title": title,
+            "body_widgets": [],
+            "pack_infos": [],
+        }
+        return wrapper, title_lbl
+
+    def _register_section_body(self, key: str, body_widgets: list):
+        entry = self._collapsible_registry.get(key)
+        if not entry:
+            return
+        entry["body_widgets"] = list(body_widgets)
+        entry["pack_infos"] = [w.pack_info() for w in body_widgets]
+        if self.collapsed_sections.get(key, False):
+            self._set_collapsed(key, True, save=False)
+
+    def _make_card_collapsible(self, card_frame, key: str, title: str, header_widget, body_widgets: list):
+        btn_hide = ctk.CTkButton(
+            header_widget,
+            text="Hide",
+            width=42,
+            height=18,
+            font=ctk.CTkFont(size=10),
+            fg_color="#232938",
+            hover_color="#334155",
+            text_color="#94a3b8",
+            corner_radius=5,
+            command=lambda k=key: self._set_collapsed(k, True),
+        )
+        btn_hide.pack(side="right", padx=(6, 0))
+
+        collapsed_bar = ctk.CTkButton(
+            card_frame,
+            text=f"▸ {title}  •  Click to expand",
+            height=26,
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+            fg_color="transparent",
+            hover_color="#232938",
+            text_color="#94a3b8",
+            corner_radius=6,
+            command=lambda k=key: self._set_collapsed(k, False),
+        )
+
+        self._collapsible_registry[key] = {
+            "type": "card",
+            "card_frame": card_frame,
+            "header_widget": header_widget,
+            "collapsed_bar": collapsed_bar,
+            "title": title,
+            "header_pack_info": header_widget.pack_info(),
+            "body_widgets": list(body_widgets),
+            "pack_infos": [w.pack_info() for w in body_widgets],
+        }
+        if self.collapsed_sections.get(key, False):
+            self._set_collapsed(key, True, save=False)
+
+    def _set_collapsed(self, key: str, collapsed: bool, save: bool = True):
+        entry = self._collapsible_registry.get(key)
+        if not entry:
+            return
+
+        if entry["type"] == "section":
+            if collapsed:
+                for w in entry["body_widgets"]:
+                    w.pack_forget()
+                entry["header_row"].pack_forget()
+                entry["collapsed_bar"].pack(fill="x", pady=(2, 2))
+            else:
+                entry["collapsed_bar"].pack_forget()
+                entry["header_row"].pack(fill="x")
+                prev = entry["wrapper"]
+                for w, info in zip(entry["body_widgets"], entry["pack_infos"]):
+                    clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
+                    w.pack(**clean_info, after=prev)
+                    prev = w
+        else:
+            if collapsed:
+                for w in entry["body_widgets"]:
+                    w.pack_forget()
+                entry["header_widget"].pack_forget()
+                entry["collapsed_bar"].pack(fill="x", padx=6, pady=2)
+            else:
+                entry["collapsed_bar"].pack_forget()
+                h_info = {k: v for k, v in entry["header_pack_info"].items() if k not in ("in", "after", "before")}
+                entry["header_widget"].pack(**h_info)
+                prev = entry["header_widget"]
+                for w, info in zip(entry["body_widgets"], entry["pack_infos"]):
+                    clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
+                    w.pack(**clean_info, after=prev)
+                    prev = w
+
+        self.collapsed_sections[key] = bool(collapsed)
+        if save:
+            self._save_persistent_config()
+        if hasattr(self, "left_frame") and hasattr(self.left_frame, "_parent_canvas"):
+            self.after(30, lambda: self.left_frame._parent_canvas.configure(
+                scrollregion=self.left_frame._parent_canvas.bbox("all")
+            ))
+
+    def _update_collapsible_title(self, key: str, new_title: str):
+        entry = self._collapsible_registry.get(key)
+        if not entry:
+            return
+        entry["title"] = new_title
+        if "title_lbl" in entry:
+            entry["title_lbl"].configure(text=new_title)
+        if "collapsed_bar" in entry:
+            entry["collapsed_bar"].configure(text=f"▸ {new_title}  •  Click to expand")
 
     # ==============================================================
     # YOUTUBE INTEGRATION TOOLS (INLINE IN SHORTS & VIDEOS PANELS)
@@ -2826,7 +3231,8 @@ class StudioClipperApp(ctk.CTk):
     # ==============================================================
     def _sync_to_active_config(self):
         """Persists mode-specific control values (1 & 2) into active profile and universal values (3 & 4) to disk."""
-        cfg = self.shorts_config if self.active_mode == "shorts" else self.videos_config
+        edit_mode = getattr(self, "last_edit_mode", "shorts") if self.active_mode == "queue" else self.active_mode
+        cfg = self.shorts_config if edit_mode == "shorts" else self.videos_config
         # Section 1: Source Video
         if hasattr(self, "video_path") and self.video_path:
             cfg["video_path"] = self.video_path
@@ -2874,6 +3280,7 @@ class StudioClipperApp(ctk.CTk):
                     "enabled": audio_on,
                     "path": audio_entry_val or getattr(self, "audio_path", "") or "",
                     "video_volume": getattr(self, "current_video_vol", 1.0),
+                    "video_speed": getattr(self, "current_video_speed", 1.0),
                 },
                 # Section 3: Universal Subtitles Configuration
                 "subtitles": {
@@ -2894,6 +3301,7 @@ class StudioClipperApp(ctk.CTk):
                     "volume": self.current_vol
                 },
                 "skip_existing": skip_on,
+                "collapsed_sections": getattr(self, "collapsed_sections", {}),
                 # YouTube Integration State (Saved across restarts)
                 "youtube_config": {
                     "enabled": getattr(self, "yt_enabled", False),
@@ -2908,10 +3316,23 @@ class StudioClipperApp(ctk.CTk):
             pass
 
     def _switch_mode(self, new_mode: str):
-        """Switches editing context between Shorts (<=3m) and Videos (>3m & full exports).
+        """Switches editing context between Shorts (<=3m), Videos (>3m & full exports), and Queue.
         Only Sections 1 & 2 change per mode. Sections 3 & 4 remain completely universal!
         """
         if self.active_mode == new_mode:
+            if new_mode == "queue" and hasattr(self, "right_tabs"):
+                self.right_tabs.set("📋 YouTube Queue")
+            return
+
+        if new_mode == "queue":
+            self._sync_to_active_config()
+            self.active_mode = "queue"
+            self.btn_mode_queue.configure(fg_color="#cbd5e1", text_color="#0f172a", hover_color="#e2e8f0")
+            self.btn_mode_shorts.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+            self.btn_mode_videos.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+            if hasattr(self, "right_tabs"):
+                self.right_tabs.set("📋 YouTube Queue")
+            self._save_persistent_config()
             return
 
         if hasattr(self, "yt_active_mode_lbl"):
@@ -2920,12 +3341,18 @@ class StudioClipperApp(ctk.CTk):
         # 1. Save current controls into current profile
         self._sync_to_active_config()
         self.active_mode = new_mode
+        self.last_edit_mode = new_mode
+
+        if hasattr(self, "btn_mode_queue"):
+            self.btn_mode_queue.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
+        if hasattr(self, "right_tabs") and self.right_tabs.get() == "📋 YouTube Queue":
+            self.right_tabs.set("Crop Framing & Preview")
 
         # 2. Update pill buttons visual style & section labels
         if new_mode == "shorts":
             self.btn_mode_shorts.configure(fg_color="#cbd5e1", text_color="#0f172a", hover_color="#e2e8f0")
             self.btn_mode_videos.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
-            self.section_2_label.configure(text="2. Aspect Ratio & Crop Framing (📱 Shorts)")
+            self._update_collapsible_title("sec2", "2. Aspect Ratio & Crop Framing (📱 Shorts)")
             self.ratio_info_label.configure(
                 text="💡 Selected ratio & framing apply to Shorts (≤3m). Clips >3m automatically use Videos settings."
             )
@@ -2937,7 +3364,7 @@ class StudioClipperApp(ctk.CTk):
         else:
             self.btn_mode_videos.configure(fg_color="#cbd5e1", text_color="#0f172a", hover_color="#e2e8f0")
             self.btn_mode_shorts.configure(fg_color="transparent", text_color="#94a3b8", hover_color="#242c3d")
-            self.section_2_label.configure(text="2. Aspect Ratio & Crop Framing (🎬 Videos)")
+            self._update_collapsible_title("sec2", "2. Aspect Ratio & Crop Framing (🎬 Videos)")
             self.ratio_info_label.configure(
                 text="💡 Selected ratio & framing apply to Videos (>3m & full exports). Clips ≤3m automatically use Shorts settings."
             )
@@ -3023,6 +3450,7 @@ class StudioClipperApp(ctk.CTk):
         self._render_visual_crop()
         self._update_cli_display()
         self._on_batch_text_changed()
+
         self._update_scroll_region()
 
     def _update_scroll_region(self):
@@ -3060,6 +3488,7 @@ class StudioClipperApp(ctk.CTk):
         self._update_cli_display()
         self._update_scroll_region()
         self._on_batch_text_changed()
+
 
     def _scale_step_minus(self):
         new_val = max(0.5, min(3.0, round(self.scale_slider.get() - 0.05, 2)))
@@ -3427,6 +3856,100 @@ class StudioClipperApp(ctk.CTk):
         val = max(0.0, min(3.0, round(val, 2)))
         self.video_vol_slider.set(val)
         self._on_video_vol_slider_changed(val)
+
+    def _format_video_speed_label(self, spd: float) -> str:
+        if abs(spd - 1.0) < 0.005:
+            return "⚡ Main Video Speed: 1.00x (Normal)"
+        if spd < 1.0:
+            return f"🐢 Main Video Speed: {spd:.2f}x (Slow-Mo)"
+        if spd >= 2.0:
+            return f"🚀 Main Video Speed: {spd:.2f}x (High Speed)"
+        return f"⚡ Main Video Speed: {spd:.2f}x (Fast)"
+
+    def _apply_video_speed(self, new_speed: float, source: str = "preset") -> bool:
+        new_speed = max(0.05, round(float(new_speed), 2))
+        prev_speed = getattr(self, "current_video_speed", 1.0)
+
+        needs_confirm = False
+        if source == "custom":
+            needs_confirm = True
+        elif new_speed < 1.0:
+            if not (source == "nudge" and prev_speed < 1.0):
+                needs_confirm = True
+        elif new_speed >= 2.0:
+            if not (source == "nudge" and prev_speed >= 2.0):
+                needs_confirm = True
+
+        if needs_confirm and abs(new_speed - prev_speed) >= 0.005:
+            if new_speed < 1.0:
+                title = "Confirm Slow-Motion Speed"
+                msg = (
+                    f"You selected {new_speed:.2f}x (below 1.0x).\n\n"
+                    "This will slow down every clip (Shorts & Videos).\n"
+                    "Do you want to apply this speed?"
+                )
+            elif new_speed >= 2.0 and new_speed <= 3.0:
+                title = "Confirm High Speed (2x–3x)"
+                msg = (
+                    f"You selected {new_speed:.2f}x (2.0x to 3.0x).\n\n"
+                    "This will significantly speed up every clip (Shorts & Videos).\n"
+                    "Do you want to apply this speed?"
+                )
+            else:
+                title = "Confirm Custom Video Speed"
+                msg = (
+                    f"You entered custom speed {new_speed:.2f}x.\n\n"
+                    "This will apply to every clip (Shorts & Videos).\n"
+                    "Do you want to apply this speed?"
+                )
+            if not messagebox.askyesno(title, msg):
+                self.video_speed_slider.set(max(0.1, min(3.0, prev_speed)))
+                self._pending_slider_speed = prev_speed
+                self.video_speed_label_var.set(self._format_video_speed_label(prev_speed))
+                return False
+
+        self.current_video_speed = new_speed
+        self._pending_slider_speed = new_speed
+        self.video_speed_slider.set(max(0.1, min(3.0, new_speed)))
+        self.video_speed_label_var.set(self._format_video_speed_label(new_speed))
+        self._save_persistent_config()
+        self._update_cli_display()
+        if hasattr(self, "queue_panel"):
+            self.queue_panel.refresh_speed_banner()
+        return True
+
+    def _on_video_speed_slider_drag(self, value: float):
+        spd = round(float(value), 2)
+        self._pending_slider_speed = spd
+        self.video_speed_label_var.set(self._format_video_speed_label(spd))
+
+    def _on_video_speed_slider_release(self, event=None):
+        spd = getattr(self, "_pending_slider_speed", self.current_video_speed)
+        self._apply_video_speed(spd, source="slider")
+
+    def _video_speed_step_minus(self):
+        new_val = max(0.1, min(3.0, round(self.current_video_speed - 0.05, 2)))
+        self._apply_video_speed(new_val, source="nudge")
+
+    def _video_speed_step_plus(self):
+        new_val = max(0.1, min(3.0, round(self.current_video_speed + 0.05, 2)))
+        self._apply_video_speed(new_val, source="nudge")
+
+    def _apply_custom_video_speed(self):
+        raw = self.custom_speed_entry.get().strip().lower().rstrip("x")
+        if not raw:
+            messagebox.showwarning("Invalid Speed", "Please enter a custom speed value (e.g. 0.75, 1.25, 2.5).")
+            return
+        try:
+            val = float(raw)
+        except ValueError:
+            messagebox.showwarning("Invalid Speed", f"'{raw}' is not a valid number.")
+            return
+        if val <= 0.05 or val > 50.0:
+            messagebox.showwarning("Invalid Speed", "Please enter a speed between 0.06x and 50.0x.")
+            return
+        if self._apply_video_speed(val, source="custom"):
+            self.custom_speed_entry.delete(0, "end")
 
     def _vol_step_minus(self):
         new_val = max(0.0, min(0.5, round(self.vol_slider.get() - 0.01, 2)))
@@ -4126,6 +4649,9 @@ class StudioClipperApp(ctk.CTk):
         if hasattr(self, "current_video_vol") and abs(self.current_video_vol - 1.0) > 0.01:
             parts.append(f'--video-volume {self.current_video_vol:.2f}')
 
+        if hasattr(self, "current_video_speed") and abs(self.current_video_speed - 1.0) > 0.005:
+            parts.append(f'--video-speed {self.current_video_speed:.2f}')
+
         return " ".join(parts)
 
     def _update_cli_display(self):
@@ -4236,6 +4762,7 @@ class StudioClipperApp(ctk.CTk):
                 noise_removal=use_noise,
                 noise_intensity=noise_int,
                 video_volume=getattr(self, "current_video_vol", 1.0),
+                video_speed=getattr(self, "current_video_speed", 1.0),
                 caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
             )
 
@@ -4381,6 +4908,7 @@ class StudioClipperApp(ctk.CTk):
                 noise_removal=use_noise,
                 noise_intensity=noise_int,
                 video_volume=getattr(self, "current_video_vol", 1.0),
+                video_speed=getattr(self, "current_video_speed", 1.0),
                 caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
             )
 
@@ -4508,6 +5036,7 @@ class StudioClipperApp(ctk.CTk):
             self.batch_textbox.insert("1.0", assets["ts_content"])
             self._on_batch_text_changed()
 
+
         self._update_cli_display()
         # Switch to Batch tab
         self.right_tabs.set("✂️ Batch Auto-Clipper")
@@ -4548,6 +5077,7 @@ class StudioClipperApp(ctk.CTk):
             self.batch_textbox.delete("1.0", "end")
             self.batch_textbox.insert("1.0", fixed_text)
             self._on_batch_text_changed()
+
             messagebox.showinfo(
                 "Timestamps Auto-Fixed",
                 f"Successfully detected and fixed {count} timestamp(s) with hour typos!\n\nAll clips now have proper ~60s Reel durations."
@@ -4573,12 +5103,14 @@ class StudioClipperApp(ctk.CTk):
                 self.batch_textbox.delete("1.0", "end")
                 self.batch_textbox.insert("1.0", content)
                 self._on_batch_text_changed()
+
             except Exception as e:
                 messagebox.showerror("Error", f"Failed reading file: {e}")
 
     def _clear_batch_timestamps(self):
         self.batch_textbox.delete("1.0", "end")
         self._on_batch_text_changed()
+
 
     def _open_approved_folder(self):
         out_dir = BASE_DIR / "approved_clips"
@@ -4589,6 +5121,8 @@ class StudioClipperApp(ctk.CTk):
         """Immediately stops the running batch or video render, kills FFmpeg, and resets UI."""
         self.is_cancelled = True
         self.is_rendering = False
+        if hasattr(self, "queue_panel"):
+            self.queue_panel.stop_queue()
 
         if self.current_proc:
             try:
@@ -4795,6 +5329,7 @@ class StudioClipperApp(ctk.CTk):
                     noise_removal=use_noise,
                     noise_intensity=noise_int,
                     video_volume=getattr(self, "current_video_vol", 1.0),
+                    video_speed=getattr(self, "current_video_speed", 1.0),
                     caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
                 )
 

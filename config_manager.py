@@ -55,7 +55,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "audio": {
         "enabled": True,
         "path": "",
-        "video_volume": 1.0
+        "video_volume": 1.0,
+        "video_speed": 1.0
     },
     "subtitles": {
         "enabled": True,
@@ -74,6 +75,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "volume": 0.12
     },
     "skip_existing": True,
+    "collapsed_sections": {},
     "youtube_config": {
         "enabled": False,
         "auto_captions": True,

@@ -794,6 +794,23 @@ def get_available_encoders() -> Dict[str, bool]:
     }
 
 
+def build_atempo_filter(speed: float) -> str:
+    """Builds a chained FFmpeg atempo filter string for any positive speed multiplier."""
+    if speed <= 0 or abs(speed - 1.0) <= 0.001:
+        return ""
+    filters = []
+    rem = float(speed)
+    while rem < 0.5:
+        filters.append("atempo=0.5")
+        rem /= 0.5
+    while rem > 2.0:
+        filters.append("atempo=2.0")
+        rem /= 2.0
+    if abs(rem - 1.0) > 0.0001:
+        filters.append(f"atempo={rem:.6f}")
+    return ",".join(filters)
+
+
 def run_pipeline(
     video_path: str,
     output_path: str,
@@ -823,6 +840,7 @@ def run_pipeline(
     noise_removal: bool = False,
     noise_intensity: str = "Medium",
     video_volume: float = 1.0,
+    video_speed: float = 1.0,
     music_fade_in: float = 0.0,
     music_fade_out: float = 0.0,
     music_loop: Optional[bool] = None,
@@ -833,6 +851,8 @@ def run_pipeline(
 ) -> None:
     """Runs the FFmpeg pipeline with optional duration / start for preview or full render."""
     check_dependencies()
+    video_speed = max(0.05, float(video_speed)) if video_speed and video_speed > 0 else 1.0
+    has_speed_change = abs(video_speed - 1.0) > 0.001
     v_info = probe_video(video_path)
     total_dur = v_info["duration"]
 
@@ -855,7 +875,7 @@ def run_pipeline(
         try:
             m_info = probe_audio(music_path)
             music_dur = m_info.get("duration", 0.0)
-            target_dur = duration_sec if (duration_sec and duration_sec > 0) else total_dur
+            target_dur = (duration_sec if (duration_sec and duration_sec > 0) else total_dur) / video_speed
             music_loop = bool(music_dur > 0 and target_dur > 0 and music_dur < target_dur)
         except Exception:
             music_loop = True
@@ -947,6 +967,10 @@ def run_pipeline(
         filter_complex_parts.append(f"[{v_curr}]{sub_filter}[v_sub]")
         v_curr = "v_sub"
 
+    if has_speed_change:
+        filter_complex_parts.append(f"[{v_curr}]setpts=PTS/{video_speed:.6f}[v_spd]")
+        v_curr = "v_spd"
+
     if v_curr != "0:v":
         video_map = f"[{v_curr}]"
     else:
@@ -965,16 +989,19 @@ def run_pipeline(
         noise_filter_str = f",highpass=f=85,lowpass=f=9500,afftdn=nr={nr}:nf={nf}:tn=1"
 
     vol_filter_str = f",volume={video_volume:.2f}" if abs(video_volume - 1.0) > 0.01 else ""
+    atempo_str = build_atempo_filter(video_speed) if has_speed_change else ""
+    speed_audio_str = f",{atempo_str}" if atempo_str else ""
 
     music_effects = []
     if music_fade_in > 0:
         music_effects.append(f"afade=t=in:st=0:d={music_fade_in:.1f}")
-    if music_fade_out > 0 and duration_sec and duration_sec > music_fade_out:
-        music_effects.append(f"afade=t=out:st={(duration_sec - music_fade_out):.1f}:d={music_fade_out:.1f}")
+    eff_dur = (duration_sec / video_speed) if duration_sec else None
+    if music_fade_out > 0 and eff_dur and eff_dur > music_fade_out:
+        music_effects.append(f"afade=t=out:st={(eff_dur - music_fade_out):.1f}:d={music_fade_out:.1f}")
     music_fx_str = ("," + ",".join(music_effects)) if music_effects else ""
 
     if has_ext_audio:
-        filter_complex_parts.append(f"[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0{noise_filter_str}{vol_filter_str}[a_main_clean]")
+        filter_complex_parts.append(f"[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0{noise_filter_str}{vol_filter_str}{speed_audio_str}[a_main_clean]")
         if has_music:
             filter_complex_parts.append(f"[2:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,volume={music_volume:.3f}{music_fx_str}[bg_ducked]")
             filter_complex_parts.append("[a_main_clean][bg_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a_out]")
@@ -982,7 +1009,7 @@ def run_pipeline(
         else:
             audio_map = "[a_main_clean]"
     elif has_vid_audio:
-        filter_complex_parts.append(f"[0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0{noise_filter_str}{vol_filter_str}[a0_clean]")
+        filter_complex_parts.append(f"[0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0{noise_filter_str}{vol_filter_str}{speed_audio_str}[a0_clean]")
         if has_music:
             filter_complex_parts.append(f"[1:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,volume={music_volume:.3f}{music_fx_str}[bg_ducked]")
             filter_complex_parts.append("[a0_clean][bg_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a_out]")
@@ -1044,9 +1071,11 @@ def run_pipeline(
             c.extend(["-c:a", "aac", "-b:a", "192k"])
 
         if duration_sec is not None and duration_sec > 0:
-            c.extend(["-t", f"{duration_sec:.3f}"])
+            out_t = (duration_sec / video_speed) if has_speed_change else duration_sec
+            c.extend(["-t", f"{out_t:.3f}"])
         elif total_dur > 0:
-            c.extend(["-t", f"{total_dur:.3f}"])
+            out_t = (total_dur / video_speed) if has_speed_change else total_dur
+            c.extend(["-t", f"{out_t:.3f}"])
 
         c.extend(["-avoid_negative_ts", "make_zero"])
         if music_loop:
@@ -1066,6 +1095,8 @@ def run_pipeline(
         print(f"💬 Subtitles     : {srt_path}")
     if has_music:
         print(f"🎵 Music Mix     : {music_path} (Vol: {int(music_volume*100)}%)")
+    if has_speed_change:
+        print(f"⚡ Video Speed   : {video_speed:.2f}x")
     print(f"📁 Output File   : {output_path}")
     print("=" * 65 + "\n")
 
@@ -1257,6 +1288,7 @@ def generate_3segment_preview(
     noise_removal: bool = False,
     noise_intensity: str = "Medium",
     video_volume: float = 1.0,
+    video_speed: float = 1.0,
     music_fade_in: float = 0.0,
     music_fade_out: float = 0.0,
     music_loop: Optional[bool] = None,
@@ -1338,6 +1370,7 @@ def generate_3segment_preview(
                 noise_removal=noise_removal,
                 noise_intensity=noise_intensity,
                 video_volume=video_volume,
+                video_speed=video_speed,
                 music_fade_in=music_fade_in,
                 music_fade_out=music_fade_out,
                 music_loop=music_loop,
@@ -1396,6 +1429,7 @@ def main():
     parser.add_argument("-s", "--srt", "--sub", dest="srt", help="Path to subtitle or lyrics file (.srt, .ass, .lrc, .vtt)")
     parser.add_argument("-a", "--audio", help="Path to high-quality / separate main audio file (.m4a, .mp3, .wav, .aac, .opus) to replace or supply video audio")
     parser.add_argument("--video-volume", type=float, default=1.0, help="Main video / audio volume multiplier (1.0 = normal, 1.5 = 150%%, 2.0 = 200%%)")
+    parser.add_argument("--video-speed", type=float, default=1.0, help="Main video & speech speed multiplier (e.g. 0.5 = slow-mo, 1.0 = normal, 2.0 = 2x fast)")
     parser.add_argument("-m", "--music", help="Path to background music file")
     parser.add_argument("--volume", type=float, default=0.12, help="Background music volume multiplier (default: 0.12)")
     parser.add_argument("--start", type=float, default=None, help="Start time offset in seconds")
@@ -1459,6 +1493,7 @@ def main():
             audio_path=args.audio,
             sub_pos_y=args.sub_pos_y,
             video_volume=args.video_volume,
+            video_speed=args.video_speed,
             caption_overflow=args.caption_overflow
         )
     else:
@@ -1487,6 +1522,7 @@ def main():
             audio_path=args.audio,
             sub_pos_y=args.sub_pos_y,
             video_volume=args.video_volume,
+            video_speed=args.video_speed,
             caption_overflow=args.caption_overflow
         )
 
