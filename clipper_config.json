@@ -1,5 +1,5 @@
 {
-  "active_mode": "videos",
+  "active_mode": "queue",
   "shorts_config": {
     "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/🔴PLAYING GTA 6 EARLY ACCESS GAMEPLAY GET IN HERE!.mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
@@ -58,9 +58,18 @@
   },
   "skip_existing": false,
   "collapsed_sections": {
-    "sec1": true,
+    "sec1": false,
     "sec2": true,
-    "sec3": false
+    "sec3": true,
+    "sec3_style": true,
+    "audio_pair": true,
+    "sec2_scale": true,
+    "sec2_pos_x": true,
+    "sec2_pos_y": true,
+    "sec2_pad": false,
+    "sec3_flow": true,
+    "yt_music": true,
+    "sec5": false
   },
   "youtube_config": {
     "enabled": false,

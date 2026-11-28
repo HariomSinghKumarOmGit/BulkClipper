@@ -809,6 +809,11 @@ class StudioClipperApp(ctk.CTk):
         self.ratio_info_label.pack(anchor="w", pady=(0, 10))
 
         # --- A. Scale / Zoom Framing ---
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec2_scale", "Scale / Zoom Framing", sub=True
+        )
+        _sec2_scale_idx = len(self.clipper_container.winfo_children())
+
         scale_header_frame = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         scale_header_frame.pack(fill="x", pady=(0, 2))
 
@@ -868,8 +873,14 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_scale_minus, self._scale_step_minus)
         self._attach_button_repeat(self.btn_scale_plus, self._scale_step_plus)
         self._disable_slider_scroll(self.scale_slider, self.left_frame)
+        self._register_section_body("sec2_scale", self.clipper_container.winfo_children()[_sec2_scale_idx:])
 
         # --- B. Horizontal Framing (X) ---
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec2_pos_x", "Horizontal Framing (X)", sub=True
+        )
+        _sec2_posx_idx = len(self.clipper_container.winfo_children())
+
         pos_header_frame = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         pos_header_frame.pack(fill="x", pady=(0, 2))
 
@@ -929,8 +940,14 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_pos_minus, self._pos_step_minus)
         self._attach_button_repeat(self.btn_pos_plus, self._pos_step_plus)
         self._disable_slider_scroll(self.pos_slider, self.left_frame)
+        self._register_section_body("sec2_pos_x", self.clipper_container.winfo_children()[_sec2_posx_idx:])
 
         # --- C. Vertical Framing (Y) ---
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec2_pos_y", "Vertical Framing (Y)", sub=True
+        )
+        _sec2_posy_idx = len(self.clipper_container.winfo_children())
+
         pos_y_header_frame = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         pos_y_header_frame.pack(fill="x", pady=(0, 2))
 
@@ -990,8 +1007,14 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_pos_y_minus, self._pos_y_step_minus)
         self._attach_button_repeat(self.btn_pos_y_plus, self._pos_y_step_plus)
         self._disable_slider_scroll(self.pos_y_slider, self.left_frame)
+        self._register_section_body("sec2_pos_y", self.clipper_container.winfo_children()[_sec2_posy_idx:])
 
         # --- D. Frame Padding (Shift Clip Up / Letterbox) ---
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec2_pad", "Frame Padding (Shift / Letterbox)", sub=True
+        )
+        _sec2_pad_idx = len(self.clipper_container.winfo_children())
+
         pad_header_frame = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
         pad_header_frame.pack(fill="x", pady=(0, 2))
 
@@ -1097,8 +1120,14 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_pad_bottom_minus, self._pad_bottom_step_minus)
         self._attach_button_repeat(self.btn_pad_bottom_plus, self._pad_bottom_step_plus)
         self._disable_slider_scroll(self.pad_bottom_slider, self.left_frame)
+        self._register_section_body("sec2_pad", self.clipper_container.winfo_children()[_sec2_pad_idx:])
 
         # --- E. Bottom Black Fade (Caption Contrast) Switch & Controls ---
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec2_fade", "🖤 Bottom Black Fade (Caption Contrast)", sub=True
+        )
+        _sec2_fade_idx = len(self.clipper_container.winfo_children())
+
         fade_box = ctk.CTkFrame(self.clipper_container, fg_color="#182030", border_width=1, border_color="#374151", corner_radius=8)
         fade_box.pack(fill="x", pady=(0, 14))
 
@@ -1219,6 +1248,7 @@ class StudioClipperApp(ctk.CTk):
         ctk.CTkButton(fade_presets_row, text="Deep (65%)", height=24, font=ctk.CTkFont(size=10), fg_color="#2b3245", hover_color="#3b445c", command=lambda: self._set_fade_preset(0.65, 1.0, 1.6, 0.0)).pack(side="left", expand=True, fill="x", padx=(0, 3))
         ctk.CTkButton(fade_presets_row, text="Max Spread (85%)", height=24, font=ctk.CTkFont(size=10), fg_color="#2b3245", hover_color="#3b445c", command=lambda: self._set_fade_preset(0.85, 1.0, 2.0, 0.0)).pack(side="left", expand=True, fill="x")
 
+        self._register_section_body("sec2_fade", self.clipper_container.winfo_children()[_sec2_fade_idx:])
         self._register_section_body("sec2", self.clipper_container.winfo_children()[self._sec2_start_idx:])
 
         # 3. Subtitles & Captions / Lyrics
@@ -1246,6 +1276,11 @@ class StudioClipperApp(ctk.CTk):
         self.btn_browse_srt.pack(side="right")
 
         # Caption Style Menu (Presets from marketplace: Soothe White Light, Viral Yellow, etc.)
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec3_style", "Caption Style, Font, Border & Size", sub=True
+        )
+        _sec3_style_idx = len(self.clipper_container.winfo_children())
+
         ctk.CTkLabel(self.clipper_container, text="Caption Style Preset:", font=ctk.CTkFont(size=12, weight="bold"), text_color="#cbd5e1").pack(anchor="w", pady=(4, 2))
 
         caption_styles_list = list(CAPTION_STYLES.keys())
@@ -1351,6 +1386,7 @@ class StudioClipperApp(ctk.CTk):
 
         self._attach_button_repeat(self.btn_size_minus, lambda: self._step_font_size(-2))
         self._attach_button_repeat(self.btn_size_plus, lambda: self._step_font_size(2))
+        self._register_section_body("sec3_style", self.clipper_container.winfo_children()[_sec3_style_idx:])
 
         # Subtitle Vertical Position (Y) Card
         sub_pos_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
@@ -1427,6 +1463,13 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_sub_pos_plus, self._step_sub_pos_plus)
         self._disable_slider_scroll(self.sub_pos_slider, self.left_frame)
         self._sync_sub_pos_menu_preset(pct_val)
+        self._make_card_collapsible(
+            sub_pos_card,
+            "sec3_pos",
+            "Vertical Position (Y)",
+            sub_pos_header,
+            [sub_pos_ctrl_frame],
+        )
 
         # Subtitle Text Flow / Layout Card (Word Wrap vs Overflow)
         flow_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
@@ -1484,6 +1527,14 @@ class StudioClipperApp(ctk.CTk):
             command=lambda: self._set_caption_overflow(True)
         )
         self.btn_flow_overflow.pack(side="left")
+
+        self._make_card_collapsible(
+            flow_card,
+            "sec3_flow",
+            "Caption Flow (Word Wrap / Overflow)",
+            flow_header,
+            [flow_ctrl_frame],
+        )
 
         self._register_section_body("sec3", self.clipper_container.winfo_children()[self._sec3_start_idx:])
 
@@ -1591,6 +1642,11 @@ class StudioClipperApp(ctk.CTk):
         self.yt_music_status_label.pack(anchor="w", padx=10, pady=(0, 6))
 
         # Ducking volume slider with - / + nudge buttons
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec4_vol", "Background Volume (Ducking)", sub=True
+        )
+        _sec4_vol_idx = len(self.clipper_container.winfo_children())
+
         vol_pct = int(round(self.current_vol * 100))
         self.vol_label_var = ctk.StringVar(value=f"Background Volume: {vol_pct}% (Speech stays crisp)")
         self.vol_label = ctk.CTkLabel(self.clipper_container, textvariable=self.vol_label_var, font=ctk.CTkFont(size=12))
@@ -1636,6 +1692,7 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_vol_minus, self._vol_step_minus)
         self._attach_button_repeat(self.btn_vol_plus, self._vol_step_plus)
         self._disable_slider_scroll(self.vol_slider, self.left_frame)
+        self._register_section_body("sec4_vol", self.clipper_container.winfo_children()[_sec4_vol_idx:])
 
         self._make_card_collapsible(
             yt_music_card,
@@ -1949,21 +2006,26 @@ class StudioClipperApp(ctk.CTk):
         lbl.pack(anchor="w", pady=(6, 4))
         return lbl
 
-    def _create_collapsible_section_header(self, parent, key: str, title: str):
+    def _create_collapsible_section_header(self, parent, key: str, title: str, sub: bool = False):
         wrapper = ctk.CTkFrame(parent, fg_color="transparent")
-        wrapper.pack(fill="x", pady=(6, 4))
+        wrapper.pack(fill="x", pady=(4, 2) if sub else (6, 4))
 
         header_row = ctk.CTkFrame(wrapper, fg_color="transparent")
         header_row.pack(fill="x")
 
-        title_lbl = ctk.CTkLabel(header_row, text=title, font=ctk.CTkFont(size=13, weight="bold"))
+        title_lbl = ctk.CTkLabel(
+            header_row,
+            text=title,
+            font=ctk.CTkFont(size=12 if sub else 13, weight="bold"),
+            text_color="#94a3b8" if sub else None,
+        )
         title_lbl.pack(side="left", anchor="w")
 
         btn_hide = ctk.CTkButton(
             header_row,
             text="Hide",
-            width=46,
-            height=20,
+            width=44 if sub else 46,
+            height=18 if sub else 20,
             font=ctk.CTkFont(size=10),
             fg_color="#1e293b",
             hover_color="#334155",
@@ -1976,9 +2038,9 @@ class StudioClipperApp(ctk.CTk):
         collapsed_bar = ctk.CTkButton(
             wrapper,
             text=f"▸ {title}  •  Click to expand",
-            height=26,
+            height=24 if sub else 26,
             anchor="w",
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11 if sub else 12),
             fg_color="#151924",
             hover_color="#1e2433",
             text_color="#94a3b8",
@@ -2003,7 +2065,13 @@ class StudioClipperApp(ctk.CTk):
         if not entry:
             return
         entry["body_widgets"] = list(body_widgets)
-        entry["pack_infos"] = [w.pack_info() for w in body_widgets]
+        pack_infos = []
+        for w in body_widgets:
+            try:
+                pack_infos.append(w.pack_info())
+            except Exception:
+                pack_infos.append(None)
+        entry["pack_infos"] = pack_infos
         if self.collapsed_sections.get(key, False):
             self._set_collapsed(key, True, save=False)
 
@@ -2055,8 +2123,15 @@ class StudioClipperApp(ctk.CTk):
 
         if entry["type"] == "section":
             if collapsed:
-                for w in entry["body_widgets"]:
-                    w.pack_forget()
+                for i, w in enumerate(entry["body_widgets"]):
+                    if getattr(w, "_collapsed_by", None) in (None, key):
+                        if entry["pack_infos"][i] is None and w.winfo_manager() == "pack":
+                            try:
+                                entry["pack_infos"][i] = w.pack_info()
+                            except Exception:
+                                pass
+                        w._collapsed_by = key
+                        w.pack_forget()
                 entry["header_row"].pack_forget()
                 entry["collapsed_bar"].pack(fill="x", pady=(2, 2))
             else:
@@ -2064,13 +2139,18 @@ class StudioClipperApp(ctk.CTk):
                 entry["header_row"].pack(fill="x")
                 prev = entry["wrapper"]
                 for w, info in zip(entry["body_widgets"], entry["pack_infos"]):
-                    clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
-                    w.pack(**clean_info, after=prev)
-                    prev = w
+                    if getattr(w, "_collapsed_by", None) in (None, key):
+                        w._collapsed_by = None
+                        if info is not None:
+                            clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
+                            w.pack(**clean_info, after=prev)
+                            prev = w
         else:
             if collapsed:
                 for w in entry["body_widgets"]:
-                    w.pack_forget()
+                    if getattr(w, "_collapsed_by", None) in (None, key):
+                        w._collapsed_by = key
+                        w.pack_forget()
                 entry["header_widget"].pack_forget()
                 entry["collapsed_bar"].pack(fill="x", padx=6, pady=2)
             else:
@@ -2079,9 +2159,11 @@ class StudioClipperApp(ctk.CTk):
                 entry["header_widget"].pack(**h_info)
                 prev = entry["header_widget"]
                 for w, info in zip(entry["body_widgets"], entry["pack_infos"]):
-                    clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
-                    w.pack(**clean_info, after=prev)
-                    prev = w
+                    if getattr(w, "_collapsed_by", None) in (None, key):
+                        w._collapsed_by = None
+                        clean_info = {k: v for k, v in info.items() if k not in ("in", "after", "before")}
+                        w.pack(**clean_info, after=prev)
+                        prev = w
 
         self.collapsed_sections[key] = bool(collapsed)
         if save:
