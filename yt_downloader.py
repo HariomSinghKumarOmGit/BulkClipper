@@ -108,6 +108,67 @@ def format_eta(seconds: Optional[int]) -> str:
 DEFAULT_EXPIRY_DAYS: float = 2.0
 
 
+def get_youtube_cookies_file(custom_path: Optional[str] = None) -> Optional[str]:
+    """
+    Finds YouTube cookies.txt file if available.
+    Searches:
+      1. custom_path (if provided and valid)
+      2. clipper_config.json -> youtube_config -> cookies_file
+      3. BASE_DIR / "cookies.txt"
+      4. DOWNLOADS_DIR / "cookies.txt"
+      5. ~/.config/yt-dlp/cookies.txt
+      6. ~/Downloads/cookies.txt
+      7. ~/cookies.txt
+    """
+    if custom_path and os.path.isfile(custom_path) and os.path.getsize(custom_path) > 0:
+        return str(Path(custom_path).resolve())
+
+    try:
+        from config_manager import load_saved_config
+        cfg = load_saved_config()
+        cfg_cookies = cfg.get("youtube_config", {}).get("cookies_file", "")
+        if cfg_cookies and os.path.isfile(cfg_cookies) and os.path.getsize(cfg_cookies) > 0:
+            return str(Path(cfg_cookies).resolve())
+    except Exception:
+        pass
+
+    candidates = [
+        BASE_DIR / "cookies.txt",
+        DOWNLOADS_DIR / "cookies.txt",
+        Path.home() / ".config" / "yt-dlp" / "cookies.txt",
+        Path.home() / "Downloads" / "cookies.txt",
+        Path.home() / "cookies.txt",
+    ]
+    for c in candidates:
+        if c.is_file() and c.stat().st_size > 0:
+            return str(c.resolve())
+    return None
+
+
+def format_youtube_error(err_str: str) -> str:
+    """Provides clear, friendly, and actionable suggestions for common YouTube/yt-dlp errors."""
+    lower_err = err_str.lower()
+    if (
+        "confirm you’re not a bot" in lower_err
+        or "confirm you're not a bot" in lower_err
+        or "sign in to confirm" in lower_err
+        or "use --cookies" in lower_err
+    ):
+        return (
+            "YouTube Anti-Bot Verification Required (Sign-in required):\n\n"
+            "YouTube has restricted automated requests from this network or for this video, "
+            "requiring browser session cookies to verify you are a real user.\n\n"
+            "👉 Quick Fix (1 minute):\n"
+            "1. Install the free extension 'Get cookies.txt LOCALLY' or 'Export Cookies' in your browser (Chrome/Brave/Firefox/Edge).\n"
+            "2. Open YouTube while logged in, open the extension, and export 'cookies.txt'.\n"
+            f"3. Place 'cookies.txt' directly in your project folder:\n"
+            f"   {BASE_DIR / 'cookies.txt'}\n"
+            "   (Or click '🍪 Import cookies.txt' in the app)\n\n"
+            "Once saved, downloads will work seamlessly without bot prompts."
+        )
+    return err_str
+
+
 def cleanup_expired_youtube_videos(
     max_age_days: float = DEFAULT_EXPIRY_DAYS,
     downloads_dir: Optional[Path] = None,
@@ -272,6 +333,8 @@ class YouTubeDownloader:
         completion_callback: Optional[Callable[[str], None]] = None,
         error_callback: Optional[Callable[[str], None]] = None,
         auto_cleanup_days: Optional[float] = DEFAULT_EXPIRY_DAYS,
+        cookies_file: Optional[str] = None,
+        cookies_from_browser: Optional[str] = None,
     ):
         self.output_dir = Path(output_dir) if output_dir else DOWNLOADS_DIR
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +342,8 @@ class YouTubeDownloader:
         self.completion_callback = completion_callback
         self.error_callback = error_callback
         self.auto_cleanup_days = auto_cleanup_days
+        self.cookies_file = cookies_file or get_youtube_cookies_file()
+        self.cookies_from_browser = cookies_from_browser
 
         self._cancel_requested = False
         self._current_ydl = None
@@ -475,6 +540,13 @@ class YouTubeDownloader:
             ydl_opts["js_runtimes"] = {"node": {"path": node_bin}}
             ydl_opts["remote_components"] = {"ejs:github"}
 
+        # Attach authentication cookies if available to bypass YouTube bot detection
+        cookie_path = self.cookies_file or get_youtube_cookies_file()
+        if cookie_path and os.path.isfile(cookie_path):
+            ydl_opts["cookiefile"] = cookie_path
+        elif self.cookies_from_browser:
+            ydl_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+
         try:
             self._emit_progress({
                 "status": "fetching_info",
@@ -607,8 +679,9 @@ class YouTubeDownloader:
                     self.error_callback(msg)
                 return None
 
-            err_str = str(e)
-            print(f"[YouTubeDownloader] Download error: {err_str}", file=sys.stderr)
+            raw_err = str(e)
+            err_str = format_youtube_error(raw_err)
+            print(f"[YouTubeDownloader] Download error: {raw_err}", file=sys.stderr)
             self._emit_progress({
                 "status": "error",
                 "percent": 0.0,
@@ -660,6 +733,13 @@ class YouTubeDownloader:
             if node_bin:
                 sub_opts["js_runtimes"] = {"node": {"path": node_bin}}
                 sub_opts["remote_components"] = {"ejs:github"}
+
+            # Attach authentication cookies if available
+            cookie_path = self.cookies_file or get_youtube_cookies_file()
+            if cookie_path and os.path.isfile(cookie_path):
+                sub_opts["cookiefile"] = cookie_path
+            elif self.cookies_from_browser:
+                sub_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
 
             try:
                 with yt_dlp.YoutubeDL(sub_opts) as ydl:
@@ -742,6 +822,13 @@ class YouTubeDownloader:
         if node_bin:
             ydl_opts["js_runtimes"] = {"node": {"path": node_bin}}
             ydl_opts["remote_components"] = {"ejs:github"}
+
+        # Attach authentication cookies if available to bypass YouTube bot detection
+        cookie_path = self.cookies_file or get_youtube_cookies_file()
+        if cookie_path and os.path.isfile(cookie_path):
+            ydl_opts["cookiefile"] = cookie_path
+        elif self.cookies_from_browser:
+            ydl_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
 
         try:
             self._emit_progress({
@@ -918,6 +1005,13 @@ class YouTubeDownloader:
             ydl_opts["js_runtimes"] = {"node": {"path": node_bin}}
             ydl_opts["remote_components"] = {"ejs:github"}
 
+        # Attach authentication cookies if available to bypass YouTube bot detection
+        cookie_path = self.cookies_file or get_youtube_cookies_file()
+        if cookie_path and os.path.isfile(cookie_path):
+            ydl_opts["cookiefile"] = cookie_path
+        elif self.cookies_from_browser:
+            ydl_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+
         info = None
         p = None
         try:
@@ -1009,6 +1103,13 @@ class YouTubeDownloader:
         if node_bin:
             ydl_opts["js_runtimes"] = {"node": {"path": node_bin}}
             ydl_opts["remote_components"] = {"ejs:github"}
+
+        # Attach authentication cookies if available to bypass YouTube bot detection
+        cookie_path = self.cookies_file or get_youtube_cookies_file()
+        if cookie_path and os.path.isfile(cookie_path):
+            ydl_opts["cookiefile"] = cookie_path
+        elif self.cookies_from_browser:
+            ydl_opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -1121,6 +1222,8 @@ def main():
     parser.add_argument("url", help="YouTube video URL")
     parser.add_argument("-o", "--output", help="Output directory", default=str(DOWNLOADS_DIR))
     parser.add_argument("--quality", default="best", help="Download quality (best, 1080p, 720p)")
+    parser.add_argument("--cookies", help="Path to cookies.txt file", default=None)
+    parser.add_argument("--cookies-from-browser", help="Browser to extract cookies from (e.g. chrome, firefox, brave, opera)", default=None)
 
     args = parser.parse_args()
 
@@ -1161,6 +1264,8 @@ def main():
         completion_callback=on_complete,
         error_callback=on_error,
         auto_cleanup_days=DEFAULT_EXPIRY_DAYS,
+        cookies_file=args.cookies,
+        cookies_from_browser=args.cookies_from_browser,
     )
 
     downloader.download(url, quality=args.quality)

@@ -1969,13 +1969,29 @@ class StudioClipperApp(ctk.CTk):
             hover_color="#334155",
             command=self._open_downloads_folder
         )
-        self.btn_open_yt_folder.pack(side="left")
+        self.btn_open_yt_folder.pack(side="left", padx=(0, 6))
+
+        # Check existing cookies
+        has_cookies = (BASE_DIR / "cookies.txt").exists() and (BASE_DIR / "cookies.txt").stat().st_size > 0
+        cookie_text = "🍪 cookies.txt active" if has_cookies else "🍪 Import cookies.txt"
+        cookie_color = "#15803d" if has_cookies else "#334155"
+
+        self.btn_import_cookies = ctk.CTkButton(
+            ret_btn_row,
+            text=cookie_text,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=cookie_color,
+            hover_color="#1e293b",
+            command=self._import_yt_cookies
+        )
+        self.btn_import_cookies.pack(side="left")
 
         self.yt_cleanup_status_lbl = ctk.CTkLabel(
             ret_btn_row,
-            text="",
+            text="✅ Anti-bot cookies ready" if has_cookies else "",
             font=ctk.CTkFont(size=10),
-            text_color="#38bdf8"
+            text_color="#4ade80" if has_cookies else "#38bdf8"
         )
         self.yt_cleanup_status_lbl.pack(side="left", padx=(8, 0))
 
@@ -2045,6 +2061,39 @@ class StudioClipperApp(ctk.CTk):
             subprocess.run(["open", str(DOWNLOADS_DIR)])
         except Exception as e:
             messagebox.showerror("Error Opening Folder", str(e))
+
+    def _import_yt_cookies(self):
+        """Allows user to select and import a cookies.txt file to bypass YouTube bot detection."""
+        fpath = filedialog.askopenfilename(
+            title="Select YouTube cookies.txt file",
+            filetypes=[("Text / Cookie Files", "*.txt"), ("All Files", "*.*")]
+        )
+        if not fpath:
+            return
+        try:
+            dest = BASE_DIR / "cookies.txt"
+            shutil.copy2(fpath, str(dest))
+            if hasattr(self, "btn_import_cookies"):
+                self.btn_import_cookies.configure(
+                    text="🍪 cookies.txt active",
+                    fg_color="#15803d"
+                )
+            if hasattr(self, "yt_cleanup_status_lbl"):
+                self.yt_cleanup_status_lbl.configure(
+                    text="✅ cookies.txt imported successfully!",
+                    text_color="#4ade80"
+                )
+            # Update configuration
+            if hasattr(self, "youtube_config"):
+                self.youtube_config["cookies_file"] = str(dest)
+                self._save_persistent_config()
+            messagebox.showinfo(
+                "Cookies Imported",
+                "YouTube cookies.txt imported successfully!\n\n"
+                "You can now download videos without bot detection issues."
+            )
+        except Exception as e:
+            messagebox.showerror("Import Error", f"Failed to import cookies file: {e}")
 
     def _manual_clean_old_yt_videos(self):
         try:
@@ -2260,6 +2309,21 @@ class StudioClipperApp(ctk.CTk):
                 f"{err_msg}\n\n"
                 "💡 Tip: YouTube's connection stalled or experienced network latency.\n"
                 "Any partially downloaded chunks have been preserved. Clicking 'Download & Import' again will automatically resume right where it left off."
+            )
+        elif (
+            "confirm you’re not a bot" in err_msg.lower()
+            or "confirm you're not a bot" in err_msg.lower()
+            or "sign in to confirm" in err_msg.lower()
+            or "use --cookies" in err_msg.lower()
+        ):
+            friendly_msg = (
+                "🔒 YouTube Bot Verification Required:\n\n"
+                "YouTube has restricted direct downloads for this video or network and requires browser authentication cookies.\n\n"
+                "👉 Quick Fix (1 minute):\n"
+                "1. Install the free browser extension 'Get cookies.txt LOCALLY' (Chrome, Brave, Edge, or Firefox).\n"
+                "2. Open YouTube while logged in, click the extension icon, and export 'cookies.txt'.\n"
+                "3. Click the '🍪 Import cookies.txt' button in the YouTube section (or place 'cookies.txt' in the mycliper folder).\n\n"
+                "Then click 'Download & Import' again to download immediately!"
             )
         messagebox.showerror("YouTube Download Error", f"Failed to download video:\n\n{friendly_msg}")
 

@@ -44,3 +44,8 @@ env/
 !/downloaded_videos/audio/
 !/downloaded_videos/audio/.gitkeep
 assets/bottom_fade_*x*.png
+
+# Authentication & Cookies (sensitive tokens)
+cookies.txt
+*cookies*.txt
+

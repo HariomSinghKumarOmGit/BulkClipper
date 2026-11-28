@@ -80,6 +80,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "noise_removal": True,
         "noise_intensity": "Medium",
         "auto_delete_after_days": 2,
+        "cookies_file": "",
     }
 }
 
