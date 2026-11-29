@@ -318,39 +318,104 @@ def auto_fix_timestamp_text(text: str) -> Tuple[str, int]:
     return "\n".join(fixed_lines), fix_count
 
 
+CATEGORY_EMOJI_MAP = {
+    "🧘": "beginner_sadhana",
+    "🛡️": "negativity_ilaaj",
+    "🛡": "negativity_ilaaj",
+    "💡": "facts_learning",
+}
+
+
+def _normalize_hms(ts_str: str) -> str:
+    """Normalizes MM:SS or HH:MM:SS (with optional fractional part) to HH:MM:SS."""
+    core = re.split(r'[.,]', ts_str.strip())[0]
+    parts = core.split(':')
+    if len(parts) == 2:
+        return f"00:{int(parts[0]):02d}:{int(parts[1]):02d}"
+    if len(parts) == 3:
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+    return core
+
+
+def _extract_category_and_clean_title(title_text: str) -> Tuple[Optional[str], str]:
+    """Extracts trailing category emoji (🧘, 🛡️, 💡) and returns (category_tag, title_without_emoji)."""
+    s = title_text.strip()
+    for emoji, cat_tag in CATEGORY_EMOJI_MAP.items():
+        if s.endswith(emoji):
+            stripped = s[:-len(emoji)].strip()
+            return cat_tag, stripped
+    # Also check if emoji appears anywhere near the end with trailing variation selector/whitespace
+    m = re.search(r'(🧘|🛡️|🛡|💡)\s*$', s)
+    if m:
+        em = m.group(1)
+        cat_tag = CATEGORY_EMOJI_MAP.get(em)
+        stripped = s[:m.start()].strip()
+        return cat_tag, stripped
+    return None, s
+
+
 def parse_timestamp_entries(text: str) -> List[dict]:
     """
-    Parses timestamp segments and titles from raw text, markdown bullets, or lists.
+    Parses timestamp segments and titles from Markdown (.md) timelines, raw text, or lists.
     Supports:
-      * `00:00:00 - 00:00:21` — Title
-      - `00:00:00 - 00:00:21` — Title[cite: 1]
-      00:00:00 - 00:00:21 — Title
-      00:00:00 - 00:00:21 : Title
+      - Shorts:    `- `HH:MM:SS - HH:MM:SS` | TITLE: <youtube_title> <emoji> | TOP: <short_overlay_text>`
+      - Long-Form: `- `HH:MM:SS - HH:MM:SS` | TITLE: <youtube_title> <emoji>`
+      - Legacy:    `* `00:00:00 - 00:00:21` — Title` or `00:00:00 - 00:00:21 : Title`
+    Handles extra spaces around `|` or missing backticks gracefully.
     Auto-corrects accidental LLM hour-jump hallucinations (e.g. 01:01:30 - 02:02:30).
-    Preserves all legitimate short (<3 min) and long (>3 min) videos.
     """
     ts_pattern = re.compile(
-        r'(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\s*[-–—]\s*(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)'
+        r'`?(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\s*[-–—]\s*(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)`?'
     )
+    md_pipe_pattern = re.compile(
+        r'^\s*\|\s*TITLE\s*:\s*(?P<title>.+?)(?:\s*\|\s*TOP\s*:\s*(?P<top>.+?))?\s*$',
+        re.IGNORECASE
+    )
+
     entries = []
+    current_section_type: Optional[str] = None
+
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        # Strip leading bullet/list markers: -, *, +, numbers like 1., 1)
+
+        # Detect Markdown section headers (e.g. ## Shorts, ### Long-Form Videos)
+        if line.startswith('#'):
+            hdr_lower = line.lower()
+            if 'short' in hdr_lower and 'long' not in hdr_lower:
+                current_section_type = "short"
+            elif 'long' in hdr_lower:
+                current_section_type = "long"
+            continue
+
+        # Strip leading bullet/list markers: -, *, +, •, numbers like 1., 1)
         line = re.sub(r'^(?:[-*+•]|\d+[.)])\s*', '', line)
         m = ts_pattern.search(line)
         if not m:
             continue
+
         start_raw = m.group('start')
         end_raw = m.group('end')
         rest = line[m.end():].strip()
-        # Clean leading separator after timestamps
-        title_raw = re.sub(r'^[\s\-–—:|`]+', '', rest)
-        title_raw = re.sub(r'[\s`]+$', '', title_raw)
+
         # Strip AI citations like [cite: 1] or [1]
-        title_raw = re.sub(r'\[cite:\s*\d+\]', '', title_raw, flags=re.IGNORECASE)
-        title_raw = re.sub(r'\[\d+\]', '', title_raw).strip()
+        rest = re.sub(r'\[cite:\s*\d+\]', '', rest, flags=re.IGNORECASE)
+        rest = re.sub(r'\[\d+\]', '', rest).strip()
+
+        top_text: Optional[str] = None
+        has_top_field = False
+
+        pipe_match = md_pipe_pattern.match(rest)
+        if pipe_match:
+            title_raw = pipe_match.group('title').strip()
+            if pipe_match.group('top') is not None:
+                top_text = pipe_match.group('top').strip()
+                has_top_field = True
+        else:
+            # Fallback for legacy format: clean leading separator after timestamps
+            title_raw = re.sub(r'^[\s\-–—:|`]+', '', rest)
+            title_raw = re.sub(r'[\s`]+$', '', title_raw).strip()
 
         try:
             start_sec = timestamp_to_seconds(start_raw)
@@ -376,15 +441,34 @@ def parse_timestamp_entries(text: str) -> List[dict]:
                 except Exception:
                     pass
 
-            clean_title = sanitize_filename(title_raw)
+            if has_top_field:
+                clip_type = "short"
+            elif current_section_type is not None:
+                clip_type = current_section_type
+            else:
+                clip_type = "long" if duration > 180.0 else "short"
+
+            if clip_type != "short":
+                top_text = None
+
+            category, title_no_emoji = _extract_category_and_clean_title(title_raw)
+            clean_title = sanitize_filename(title_no_emoji if title_no_emoji else title_raw)
+            start_hms = _normalize_hms(start_raw)
+            end_hms = _normalize_hms(end_raw)
+
             entries.append({
+                "clip_type": clip_type,
+                "start": start_hms,
+                "end": end_hms,
                 "start_str": start_raw,
                 "end_str": end_raw,
                 "start_sec": start_sec,
                 "end_sec": end_sec,
                 "duration": duration,
                 "title": title_raw,
-                "clean_title": clean_title
+                "clean_title": clean_title,
+                "category": category,
+                "top_text": top_text,
             })
         except Exception:
             continue
@@ -483,6 +567,8 @@ def find_matching_subtitles(video_path: str) -> Optional[str]:
 def generate_speech_timed_srt(media_path: str, output_srt_path: str) -> bool:
     """
     Transcribes spoken dialogue into an accurate timestamped SRT file using Whisper AI.
+    Preserves spoken language & script: English in Roman, Hindi in Devanagari,
+    and mixed Hinglish with Hindi words in Devanagari and English words in Roman.
     Falls back to speech utterance silence detection if Whisper is unavailable.
     """
     # 1. Real Speech-to-Text with faster-whisper
@@ -491,6 +577,14 @@ def generate_speech_timed_srt(media_path: str, output_srt_path: str) -> bool:
         model = WhisperModel("tiny", device="cpu", compute_type="int8")
         segments, info = model.transcribe(
             media_path,
+            task="transcribe",
+            language=None,
+            multilingual=True,
+            initial_prompt=(
+                "Transcribe as spoken: English in Roman script, Hindi in Devanagari (हिंदी), "
+                "and Hinglish with Hindi words in Devanagari and English words in Roman. "
+                "उदाहरण: ध्यान और त्राटक में सही Visualization कैसे करें?"
+            ),
             beam_size=5,
             vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=400)

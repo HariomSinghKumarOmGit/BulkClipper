@@ -65,6 +65,28 @@ python3 studio_app.py
 
 ---
 
+## 🔑 YouTube Login & Anti-Bot Cookies
+
+When downloading YouTube videos or running the **YouTube Queue**, YouTube may occasionally prompt for bot verification. The app includes built-in authentication support:
+
+1. **Direct In-App Login (`🔑 Login to YouTube`):**
+   - Click **`🔑 Login to YouTube`** in the YouTube section of the app.
+   - A dedicated, isolated Chromium browser window (stored in `.yt_chrome_profile/`, separate from your personal browser) opens directly to YouTube Sign-In.
+   - Sign in with your Google/YouTube account. Once signed in, the app automatically extracts decrypted session cookies via Chrome DevTools Protocol (CDP) and saves them to `cookies.txt` (gitignored).
+2. **Manual Fallback (`🍪 Import cookies.txt`):**
+   - You can also export `cookies.txt` using a browser extension (e.g., *Get cookies.txt LOCALLY*) and click **`🍪 Import cookies.txt`** to load it into the project folder.
+
+---
+
+## 📝 Recent Updates (Nov 30, 2026)
+
+- **🔑 Direct YouTube Login (`yt_downloader.py`, `studio_app.py`):** Added `🔑 Login to YouTube` using an isolated browser profile (`.yt_chrome_profile/`) and CDP cookie extraction (`Storage.getCookies`) to save `cookies.txt` seamlessly without touching your main browser.
+- **🏷️ Top Title Overlay (`2B. Top Title Overlay`):** Burn customizable hook titles onto Shorts with style presets, fonts (default `Kohinoor Devanagari`), border/size controls, alignment, box width (bottom-anchored upward wrapping), and per-clip `| TOP:` batch overrides.
+- **💬 Separate Subtitle Vertical Positioning:** Independent pixel vertical margin controls for Shorts (`43px` default) and Long Videos (`25px` default) across live preview, folder batching, and YouTube queue.
+- **📋 Queue & Timestamp Improvements (`sub_utils.py`, `yt_queue.py`, `run_folder.py`):** Added `clip_type` routing (`short` / `long`), `HH:MM:SS` normalization, and trailing category emoji extraction (`🧘`, `🛡️`, `💡`) in timestamp entries.
+
+---
+
 ## 💻 Standalone Headless Command Reference
 
 ### Generate 3-Segment (0%, 45%, 75%) Combined Test Preview:

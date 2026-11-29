@@ -718,7 +718,8 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         font_nm = self.app._get_selected_font_name()
         font_sz = self.app._get_selected_font_size()
         cap_border = self.app._get_selected_caption_border()
-        sub_y = getattr(self.app, "sub_pos_y", 0.15)
+        sub_shorts_px = int(getattr(self.app, "sub_pos_shorts_px", 43))
+        sub_video_px = int(getattr(self.app, "sub_pos_video_px", 25))
         cap_overflow = bool(self.app.caption_overflow_var.get()) if hasattr(self.app, "caption_overflow_var") else False
         skip_done = bool(self.app.skip_existing_var.get()) if hasattr(self.app, "skip_existing_var") else False
         s_cfg = self.app.shorts_config
@@ -920,7 +921,13 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                         continue
 
                     dur = entry["duration"]
-                    is_long = dur > 180.0
+                    clip_type = entry.get("clip_type")
+                    if clip_type == "long":
+                        is_long = True
+                    elif clip_type == "short":
+                        is_long = False
+                    else:
+                        is_long = dur > 180.0
                     if is_long:
                         chosen_crop = videos_crop_filter
                         clip_fade = v_cfg["bottom_fade"]
@@ -968,16 +975,17 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                         fade_opacity=clip_fade_o,
                         fade_intensity=clip_fade_i,
                         fade_pos_y=clip_fade_y,
-                        sub_margin_v=None,
+                        sub_margin_v=(sub_video_px if is_long else sub_shorts_px),
                         cancel_check=check_cancel,
                         proc_callback=set_proc,
                         audio_path=audio if use_audio else None,
-                        sub_pos_y=sub_y,
+                        sub_pos_y=None,
                         noise_removal=use_noise,
                         noise_intensity=noise_int,
                         video_volume=getattr(self.app, "current_video_vol", 1.0),
                         video_speed=getattr(self.app, "current_video_speed", 1.0),
                         caption_overflow=cap_overflow,
+                        **self.app._get_top_title_kwargs(override_text=entry.get("top_text"), is_long=is_long, require_explicit=True),
                     )
 
                     if self.is_cancelled or self.app.is_cancelled:

@@ -15,10 +15,11 @@ import os
 import sys
 import time
 import shutil
+import subprocess
 import urllib.request
 import threading
 from pathlib import Path
-from typing import Optional, Callable, Dict, Any
+from typing import Optional, Callable, Dict, Any, Tuple
 
 # Auto-switch to local .venv if executed with system python
 BASE_DIR = Path(__file__).resolve().parent
@@ -159,14 +160,347 @@ def format_youtube_error(err_str: str) -> str:
             "YouTube has restricted automated requests from this network or for this video, "
             "requiring browser session cookies to verify you are a real user.\n\n"
             "👉 Quick Fix (1 minute):\n"
-            "1. Install the free extension 'Get cookies.txt LOCALLY' or 'Export Cookies' in your browser (Chrome/Brave/Firefox/Edge).\n"
-            "2. Open YouTube while logged in, open the extension, and export 'cookies.txt'.\n"
-            f"3. Place 'cookies.txt' directly in your project folder:\n"
-            f"   {BASE_DIR / 'cookies.txt'}\n"
-            "   (Or click '🍪 Import cookies.txt' in the app)\n\n"
+            "Click '🔑 Login to YouTube' in the app to sign in directly with your email,\n"
+            "or import an exported cookies.txt file via '🍪 Import cookies.txt'.\n\n"
             "Once saved, downloads will work seamlessly without bot prompts."
         )
     return err_str
+
+
+YT_CHROME_PROFILE_DIR = BASE_DIR / ".yt_chrome_profile"
+YOUTUBE_LOGIN_URL = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https://www.youtube.com"
+_AUTH_COOKIE_NAMES = {"LOGIN_INFO", "SID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"}
+
+
+def find_chrome_executable() -> Tuple[Optional[str], Optional[str]]:
+    """
+    Finds an installed Chromium-based browser on macOS/Linux/Windows.
+    Returns (yt_dlp_browser_name, executable_path) or (None, None).
+    """
+    candidates = [
+        ("chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ("chrome", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+        ("brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ("edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ("chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+    ]
+    for browser_name, exe_path in candidates:
+        if os.path.isfile(exe_path):
+            return browser_name, exe_path
+
+    for browser_name, bin_name in [
+        ("chrome", "google-chrome"),
+        ("chromium", "chromium"),
+        ("chromium", "chromium-browser"),
+        ("brave", "brave-browser"),
+        ("edge", "microsoft-edge"),
+    ]:
+        found = shutil.which(bin_name)
+        if found:
+            return browser_name, found
+
+    return None, None
+
+
+def _pick_free_port() -> int:
+    """Returns an available localhost TCP port."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _cdp_ws_send_recv(ws_url: str, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Dict[str, Any]:
+    """Sends a single CDP JSON-RPC command over a localhost WebSocket and returns the parsed response."""
+    import base64
+    import json
+    import socket
+    import struct
+    from urllib.parse import urlparse
+
+    parsed = urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(handshake.encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed unexpectedly")
+            buf += chunk
+
+        payload = json.dumps({"id": 1, "method": method, "params": params or {}}).encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked_payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        sock.sendall(bytes(header) + masked_payload)
+
+        def recv_exact(n: int) -> bytes:
+            data = bytearray()
+            while len(data) < n:
+                part = sock.recv(n - len(data))
+                if not part:
+                    raise EOFError("WebSocket connection closed while reading frame")
+                data.extend(part)
+            return bytes(data)
+
+        assembled = bytearray()
+        while True:
+            b1, b2 = recv_exact(2)
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked_in = (b2 & 0x80) != 0
+            frame_len = b2 & 0x7F
+            if frame_len == 126:
+                frame_len = struct.unpack("!H", recv_exact(2))[0]
+            elif frame_len == 127:
+                frame_len = struct.unpack("!Q", recv_exact(8))[0]
+            in_mask = recv_exact(4) if masked_in else b""
+            body = recv_exact(frame_len)
+            if masked_in:
+                body = bytes(b ^ in_mask[i % 4] for i, b in enumerate(body))
+
+            if opcode == 0x8:  # Close
+                raise EOFError("WebSocket closed by browser")
+            if opcode == 0x9:  # Ping -> Pong
+                pong_mask = os.urandom(4)
+                pong = bytearray([0x8A, 0x80 | len(body)]) + pong_mask + bytes(b ^ pong_mask[i % 4] for i, b in enumerate(body))
+                sock.sendall(bytes(pong))
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+
+            assembled.extend(body)
+            if fin:
+                msg = json.loads(assembled.decode("utf-8"))
+                assembled.clear()
+                if msg.get("id") == 1:
+                    return msg
+    finally:
+        sock.close()
+
+
+def _fetch_cookies_via_cdp(port: int, timeout: float = 4.0) -> Optional[list]:
+    """Fetches all decrypted cookies from a running Chromium instance via CDP Storage.getCookies."""
+    import json
+
+    deadline = time.time() + timeout
+    ws_url = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+                ws_url = info.get("webSocketDebuggerUrl")
+                if ws_url:
+                    break
+        except Exception:
+            time.sleep(0.15)
+
+    if not ws_url:
+        return None
+
+    try:
+        res = _cdp_ws_send_recv(ws_url, "Storage.getCookies", {}, timeout=timeout)
+        return res.get("result", {}).get("cookies")
+    except Exception:
+        return None
+
+
+def _fetch_cookies_via_headless_cdp(profile_dir: Path, timeout: float = 8.0) -> Optional[list]:
+    """Briefly launches headless Chromium on profile_dir to read decrypted cookies via CDP."""
+    _, exe_path = find_chrome_executable()
+    if not exe_path:
+        return None
+
+    port = _pick_free_port()
+    cmd = [
+        exe_path,
+        f"--user-data-dir={profile_dir.resolve()}",
+        f"--remote-debugging-port={port}",
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+
+    try:
+        return _fetch_cookies_via_cdp(port, timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def launch_youtube_login_browser(
+    profile_dir: Optional[Path] = None,
+    url: str = YOUTUBE_LOGIN_URL,
+) -> Tuple[Optional[subprocess.Popen], Optional[str], str]:
+    """
+    Opens a dedicated browser window directly to YouTube Sign-In using an isolated
+    user-data-dir so the user can log in with their email without affecting their main browser.
+    Returns (process, browser_name, error_message).
+    """
+    browser_name, exe_path = find_chrome_executable()
+    if not exe_path or not browser_name:
+        return None, None, (
+            "No supported Chromium browser (Google Chrome, Brave, Edge, or Chromium) was found.\n"
+            "Please install Google Chrome or use '🍪 Import cookies.txt' instead."
+        )
+
+    target_profile = (Path(profile_dir) if profile_dir else YT_CHROME_PROFILE_DIR).resolve()
+    target_profile.mkdir(parents=True, exist_ok=True)
+    cdp_port = _pick_free_port()
+
+    cmd = [
+        exe_path,
+        f"--user-data-dir={target_profile}",
+        f"--remote-debugging-port={cdp_port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--new-window",
+        url,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc._cdp_port = cdp_port  # type: ignore[attr-defined]
+        return proc, browser_name, ""
+    except Exception as e:
+        return None, None, f"Failed to launch {browser_name}: {e}"
+
+
+def export_youtube_cookies_from_profile(
+    profile_dir: Optional[Path] = None,
+    dest_file: Optional[Path] = None,
+    browser_name: str = "chrome",
+    cdp_port: Optional[int] = None,
+) -> Tuple[bool, int, str]:
+    """
+    Extracts decrypted cookies from the dedicated YouTube browser profile (via Chrome DevTools
+    Protocol first, falling back to yt-dlp's cookie extractor) and writes them in Netscape format
+    to cookies.txt.
+    Returns (has_auth_cookies, total_cookie_count, status_message).
+    """
+    import http.cookiejar
+    import yt_dlp.cookies
+
+    target_profile = (Path(profile_dir) if profile_dir else YT_CHROME_PROFILE_DIR).resolve()
+    target_dest = Path(dest_file) if dest_file else (BASE_DIR / "cookies.txt")
+
+    if not target_profile.exists():
+        return False, 0, "Login browser profile folder does not exist yet."
+
+    yt_domains = ("youtube.com", "google.com", "googlevideo.com", "ytimg.com", "gstatic.com", "youtu.be")
+    filtered_jar = yt_dlp.cookies.YoutubeDLCookieJar()
+    found_auth = False
+    count = 0
+
+    # Prefer CDP (works even when Chrome uses newer v11/v20 on-disk cookie encryption on macOS/Windows)
+    cdp_cookies = _fetch_cookies_via_cdp(cdp_port, timeout=2.5) if cdp_port else None
+    if cdp_cookies is None:
+        cdp_cookies = _fetch_cookies_via_headless_cdp(target_profile, timeout=8.0)
+
+    if cdp_cookies is not None:
+        for c in cdp_cookies:
+            domain = (c.get("domain") or "").lower()
+            value = c.get("value")
+            if not any(d in domain for d in yt_domains) or not isinstance(value, str):
+                continue
+            raw_expires = c.get("expires")
+            expires = int(raw_expires) if isinstance(raw_expires, (int, float)) and raw_expires > 0 else None
+            cookie = http.cookiejar.Cookie(
+                version=0,
+                name=c.get("name", ""),
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=c.get("domain", ""),
+                domain_specified=bool(c.get("domain")),
+                domain_initial_dot=c.get("domain", "").startswith("."),
+                path=c.get("path", "/"),
+                path_specified=bool(c.get("path")),
+                secure=bool(c.get("secure", False)),
+                expires=expires,
+                discard=expires is None,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": None} if c.get("httpOnly") else {},
+                rfc2109=False,
+            )
+            filtered_jar.set_cookie(cookie)
+            count += 1
+            if cookie.name in _AUTH_COOKIE_NAMES and value:
+                found_auth = True
+    else:
+        try:
+            jar = yt_dlp.cookies.extract_cookies_from_browser(
+                browser_name,
+                profile=str(target_profile),
+            )
+        except FileNotFoundError:
+            return False, 0, "No cookies database found yet. Please wait for YouTube to finish loading and sign in."
+        except Exception as e:
+            return False, 0, f"Could not read browser cookies: {e}"
+
+        for cookie in jar:
+            domain = (cookie.domain or "").lower()
+            if any(d in domain for d in yt_domains) and isinstance(cookie.value, str):
+                filtered_jar.set_cookie(cookie)
+                count += 1
+                if cookie.name in _AUTH_COOKIE_NAMES and cookie.value:
+                    found_auth = True
+
+    if count == 0:
+        return False, 0, "No YouTube or Google cookies found yet. Please sign in to YouTube first."
+
+    target_dest.parent.mkdir(parents=True, exist_ok=True)
+    filtered_jar.save(str(target_dest), ignore_discard=True, ignore_expires=True)
+
+    if not found_auth:
+        return False, count, (
+            f"Saved {count} YouTube cookies, but no logged-in session was detected yet.\n"
+            "Make sure you completed signing in with your email on YouTube."
+        )
+
+    return True, count, f"Successfully saved {count} authenticated YouTube cookies!"
 
 
 def cleanup_expired_youtube_videos(

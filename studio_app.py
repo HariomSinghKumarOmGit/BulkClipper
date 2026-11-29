@@ -46,7 +46,9 @@ from clip_tester import extract_thumbnail
 from config_manager import load_saved_config, save_saved_config
 from yt_downloader import (
     YouTubeDownloader, DOWNLOADS_DIR, AUDIO_DOWNLOADS_DIR,
-    cleanup_expired_youtube_videos, DEFAULT_EXPIRY_DAYS
+    cleanup_expired_youtube_videos, DEFAULT_EXPIRY_DAYS,
+    launch_youtube_login_browser, export_youtube_cookies_from_profile,
+    YT_CHROME_PROFILE_DIR
 )
 from yt_queue import YouTubeQueuePanel
 
@@ -60,6 +62,7 @@ PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
 AVAILABLE_FONTS = [
     "Kohinoor Devanagari",
+    "Noto Sans Devanagari",
     "Arial",
     "Helvetica Neue",
     "Impact",
@@ -98,6 +101,12 @@ FONT_SIZE_OPTIONS = [
 
 FONT_FILE_MAP = {
     "Kohinoor Devanagari": ["/System/Library/Fonts/Kohinoor.ttc", "/System/Library/Fonts/KohinoorTelugu.ttc"],
+    "Noto Sans Devanagari": [
+        "/Library/Fonts/NotoSansDevanagari-Regular.ttf",
+        "/Library/Fonts/NotoSansDevanagari-Bold.ttf",
+        os.path.expanduser("~/Library/Fonts/NotoSansDevanagari-Regular.ttf"),
+        "/System/Library/Fonts/Kohinoor.ttc",
+    ],
     "Arial": ["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/ArialHB.ttc"],
     "Helvetica Neue": ["/System/Library/Fonts/HelveticaNeue.ttc", "/System/Library/Fonts/Helvetica.ttc"],
     "Impact": ["/System/Library/Fonts/Supplemental/Impact.ttf"],
@@ -206,6 +215,22 @@ class StudioClipperApp(ctk.CTk):
         self.current_video_speed = float(audio_cfg.get("video_speed", 1.0))
         self._pending_slider_speed = self.current_video_speed
 
+        # Top Title Overlay (Shorts On-Screen Hook Text)
+        top_cfg = saved_cfg.get("top_title", {})
+        self.saved_top_enabled = bool(top_cfg.get("enabled", True))
+        self.saved_top_text = top_cfg.get("text", "")
+        self.saved_top_style = top_cfg.get("style", "✨ Soothe White Light (Soft Clean Glow)")
+        self.saved_top_font = top_cfg.get("font", "Kohinoor Devanagari")
+        self.saved_top_size = top_cfg.get("size", "24pt (Medium+)")
+        self.saved_top_border = top_cfg.get("border", "Bold Border (Thick 3.2px)")
+        self.top_pos_y = float(top_cfg.get("pos_y", 0.06))
+        self.saved_top_overflow = bool(top_cfg.get("overflow", False))
+        self.top_overflow_var = ctk.BooleanVar(value=self.saved_top_overflow)
+        self.top_align = str(top_cfg.get("align", "center")).lower()
+        if self.top_align not in ("left", "center", "right"):
+            self.top_align = "center"
+        self.top_box_width = float(top_cfg.get("box_width", 0.90))
+
         # Universal Sections 3 (Subtitles) & 4 (Music & Volume)
         sub_cfg = saved_cfg.get("subtitles", {})
         self.saved_caption_style = sub_cfg.get("style", "✨ Soothe White Light (Soft Clean Glow)")
@@ -215,6 +240,8 @@ class StudioClipperApp(ctk.CTk):
         self.saved_caption_pos = sub_cfg.get("position", "Caption: On Video Fade (Above Padding)")
         default_pos_y = 0.06 if "Inside Black" in self.saved_caption_pos else 0.15
         self.sub_pos_y = float(sub_cfg.get("pos_y", default_pos_y))
+        self.sub_pos_shorts_px = max(0, min(260, int(round(float(sub_cfg.get("pos_y_shorts_px", 43))))))
+        self.sub_pos_video_px = max(0, min(260, int(round(float(sub_cfg.get("pos_y_video_px", 25))))))
         self.saved_caption_overflow = bool(sub_cfg.get("overflow", False))
         self.caption_overflow_var = ctk.BooleanVar(value=self.saved_caption_overflow)
         self.saved_sub_enabled = sub_cfg.get("enabled", True)
@@ -1251,6 +1278,255 @@ class StudioClipperApp(ctk.CTk):
         self._register_section_body("sec2_fade", self.clipper_container.winfo_children()[_sec2_fade_idx:])
         self._register_section_body("sec2", self.clipper_container.winfo_children()[self._sec2_start_idx:])
 
+        # Top Title Overlay (Shorts On-Screen Hook Text) - Above Captions
+        self._create_collapsible_section_header(
+            self.clipper_container, "sec_top_title", "2B. Top Title Overlay (Shorts Hook Text)"
+        )
+        self._sec_top_start_idx = len(self.clipper_container.winfo_children())
+
+        self.top_title_switch_var = ctk.BooleanVar(value=self.saved_top_enabled)
+        self.top_title_switch = ctk.CTkSwitch(
+            self.clipper_container,
+            text="Burn Top Title Overlay on Shorts (or use | TOP: from batch)",
+            variable=self.top_title_switch_var,
+            command=lambda: (self._render_visual_crop(), self._update_cli_display(), self._save_persistent_config())
+        )
+        self.top_title_switch.pack(anchor="w", pady=(0, 8))
+
+        top_text_box = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
+        top_text_box.pack(fill="x", pady=(0, 8))
+        self.top_title_entry = ctk.CTkEntry(
+            top_text_box,
+            placeholder_text="Default Top Title (auto-overridden per Short by | TOP: in batch)..."
+        )
+        if self.saved_top_text:
+            self.top_title_entry.insert(0, self.saved_top_text)
+        self.top_title_entry.pack(fill="x")
+        self.top_title_entry.bind("<KeyRelease>", lambda _e: (self._render_visual_crop(), self._save_persistent_config()))
+
+        # Top Title Style, Font, Border & Size
+        _, _ = self._create_collapsible_section_header(
+            self.clipper_container, "sec_top_style", "Top Title Style, Font, Border & Size", sub=True
+        )
+        _sec_top_style_idx = len(self.clipper_container.winfo_children())
+
+        ctk.CTkLabel(self.clipper_container, text="Top Title Style Preset:", font=ctk.CTkFont(size=12, weight="bold"), text_color="#cbd5e1").pack(anchor="w", pady=(4, 2))
+        top_styles_list = list(CAPTION_STYLES.keys())
+        self.top_style_menu = ctk.CTkOptionMenu(
+            self.clipper_container,
+            values=top_styles_list,
+            command=lambda _: (self._render_visual_crop(), self._update_cli_display(), self._save_persistent_config())
+        )
+        if self.saved_top_style in top_styles_list:
+            self.top_style_menu.set(self.saved_top_style)
+        else:
+            self.top_style_menu.set("✨ Soothe White Light (Soft Clean Glow)")
+        self.top_style_menu.pack(fill="x", pady=(0, 8))
+
+        top_fb_row = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
+        top_fb_row.pack(fill="x", pady=(0, 8))
+
+        top_font_col = ctk.CTkFrame(top_fb_row, fg_color="transparent")
+        top_font_col.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ctk.CTkLabel(top_font_col, text="Title Font Family:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(anchor="w", pady=(0, 2))
+        self.top_font_menu = ctk.CTkOptionMenu(
+            top_font_col,
+            values=AVAILABLE_FONTS,
+            command=lambda _: (self._render_visual_crop(), self._update_cli_display(), self._save_persistent_config())
+        )
+        self.top_font_menu.set(self.saved_top_font if self.saved_top_font in AVAILABLE_FONTS else "Kohinoor Devanagari")
+        self.top_font_menu.pack(fill="x")
+
+        top_border_col = ctk.CTkFrame(top_fb_row, fg_color="transparent")
+        top_border_col.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ctk.CTkLabel(top_border_col, text="Title Border / Outline:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(anchor="w", pady=(0, 2))
+        self.top_border_menu = ctk.CTkOptionMenu(
+            top_border_col,
+            values=BORDER_OPTIONS,
+            command=lambda _: (self._render_visual_crop(), self._update_cli_display(), self._save_persistent_config())
+        )
+        self.top_border_menu.set(self.saved_top_border if self.saved_top_border in BORDER_OPTIONS else "Bold Border (Thick 3.2px)")
+        self.top_border_menu.pack(fill="x")
+
+        top_size_row = ctk.CTkFrame(self.clipper_container, fg_color="transparent")
+        top_size_row.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(top_size_row, text="Title Size:", font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(side="left", padx=(0, 10))
+        top_size_ctrl = ctk.CTkFrame(top_size_row, fg_color="transparent")
+        top_size_ctrl.pack(side="right")
+
+        self.btn_top_size_minus = ctk.CTkButton(
+            top_size_ctrl, text="-", width=28, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_size_minus.pack(side="left", padx=(0, 4))
+
+        self.top_size_menu = ctk.CTkOptionMenu(
+            top_size_ctrl,
+            values=FONT_SIZE_OPTIONS,
+            width=140,
+            command=lambda _: (self._render_visual_crop(), self._update_cli_display(), self._save_persistent_config())
+        )
+        matched_top_sz = False
+        for opt in FONT_SIZE_OPTIONS:
+            if self.saved_top_size in opt or opt in self.saved_top_size:
+                self.top_size_menu.set(opt)
+                matched_top_sz = True
+                break
+        if not matched_top_sz:
+            self.top_size_menu.set("24pt (Medium+)")
+        self.top_size_menu.pack(side="left", padx=(0, 4))
+
+        self.btn_top_size_plus = ctk.CTkButton(
+            top_size_ctrl, text="+", width=28, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_size_plus.pack(side="left")
+        self._attach_button_repeat(self.btn_top_size_minus, lambda: self._step_top_font_size(-2))
+        self._attach_button_repeat(self.btn_top_size_plus, lambda: self._step_top_font_size(2))
+        self._register_section_body("sec_top_style", self.clipper_container.winfo_children()[_sec_top_style_idx:])
+
+        # Top Title Vertical Position (Y from Top) Card
+        top_pos_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
+        top_pos_card.pack(fill="x", pady=(0, 10), padx=2)
+        top_pos_header = ctk.CTkFrame(top_pos_card, fg_color="transparent")
+        top_pos_header.pack(fill="x", padx=10, pady=(8, 4))
+
+        top_pct_val = int(round(self.top_pos_y * 100))
+        self.top_pos_label_var = ctk.StringVar(value=f"Top Vertical Position (Y): {top_pct_val}%")
+        ctk.CTkLabel(top_pos_header, textvariable=self.top_pos_label_var, font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(side="left")
+
+        TOP_POS_PRESETS = [
+            "🔝 Top Padding (6%)",
+            "✨ Upper Video Edge (14%)",
+            "⬆️ Upper Third (25%)",
+            "🎯 Screen Center (45%)",
+            "⚙️ Custom Position"
+        ]
+        self.top_pos_menu = ctk.CTkOptionMenu(
+            top_pos_header, values=TOP_POS_PRESETS, width=175, command=self._on_top_pos_preset_selected
+        )
+        self.top_pos_menu.pack(side="right")
+
+        top_pos_ctrl = ctk.CTkFrame(top_pos_card, fg_color="transparent")
+        top_pos_ctrl.pack(fill="x", padx=10, pady=(0, 10))
+        self.btn_top_pos_minus = ctk.CTkButton(
+            top_pos_ctrl, text="-", width=30, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_pos_minus.pack(side="left", padx=(0, 6))
+
+        self.top_pos_slider = ctk.CTkSlider(
+            top_pos_ctrl, from_=0.0, to=0.90, number_of_steps=90, command=self._on_top_pos_slider_changed
+        )
+        self.top_pos_slider.set(self.top_pos_y)
+        self.top_pos_slider.pack(side="left", fill="x", expand=True)
+
+        self.btn_top_pos_plus = ctk.CTkButton(
+            top_pos_ctrl, text="+", width=30, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_pos_plus.pack(side="right", padx=(6, 0))
+
+        self._attach_button_repeat(self.btn_top_pos_minus, self._step_top_pos_minus)
+        self._attach_button_repeat(self.btn_top_pos_plus, self._step_top_pos_plus)
+        self._disable_slider_scroll(self.top_pos_slider, self.left_frame)
+        self._sync_top_pos_menu_preset(top_pct_val)
+        self._make_card_collapsible(top_pos_card, "sec_top_pos", "Top Vertical Position (Y)", top_pos_header, [top_pos_ctrl])
+
+        # Top Title Text Flow / Wrapping Card
+        top_flow_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
+        top_flow_card.pack(fill="x", pady=(0, 14), padx=2)
+        top_flow_header = ctk.CTkFrame(top_flow_card, fg_color="transparent")
+        top_flow_header.pack(fill="x", padx=10, pady=(8, 4))
+
+        self.top_overflow_label_var = ctk.StringVar(
+            value="Title Flow: ⋯ Overflow (Single Line)" if self.saved_top_overflow else "Title Flow: ⤹ Word Wrap (Multi-Line)"
+        )
+        ctk.CTkLabel(top_flow_header, textvariable=self.top_overflow_label_var, font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(side="left")
+
+        top_flow_ctrl = ctk.CTkFrame(top_flow_card, fg_color="transparent")
+        top_flow_ctrl.pack(fill="x", padx=10, pady=(0, 10))
+        self.top_overflow_switch = ctk.CTkSwitch(
+            top_flow_ctrl, text="Overflow Mode", variable=self.top_overflow_var, command=self._on_top_overflow_toggle
+        )
+        self.top_overflow_switch.pack(side="left")
+
+        top_flow_btns = ctk.CTkFrame(top_flow_ctrl, fg_color="transparent")
+        top_flow_btns.pack(side="right")
+        self.btn_top_flow_wrap = ctk.CTkButton(
+            top_flow_btns, text="⤹ Word Wrap", width=90, height=28, font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color="#2563eb" if not self.saved_top_overflow else "#2b3245",
+            hover_color="#1d4ed8" if not self.saved_top_overflow else "#3b445c",
+            corner_radius=6, command=lambda: self._set_top_overflow(False)
+        )
+        self.btn_top_flow_wrap.pack(side="left", padx=(0, 6))
+        self.btn_top_flow_overflow = ctk.CTkButton(
+            top_flow_btns, text="⋯ Overflow", width=90, height=28, font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color="#2563eb" if self.saved_top_overflow else "#2b3245",
+            hover_color="#1d4ed8" if self.saved_top_overflow else "#3b445c",
+            corner_radius=6, command=lambda: self._set_top_overflow(True)
+        )
+        self.btn_top_flow_overflow.pack(side="left")
+        self._make_card_collapsible(top_flow_card, "sec_top_flow", "Title Flow (Word Wrap / Overflow)", top_flow_header, [top_flow_ctrl])
+
+        # Top Title Box Width & Alignment Card (Bottom-Anchored Growth)
+        top_box_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
+        top_box_card.pack(fill="x", pady=(0, 14), padx=2)
+        top_box_header = ctk.CTkFrame(top_box_card, fg_color="transparent")
+        top_box_header.pack(fill="x", padx=10, pady=(8, 6))
+
+        bw_pct = int(round(self.top_box_width * 100))
+        self.top_bw_label_var = ctk.StringVar(value=f"Box Width: {bw_pct}% (Bottom-Fixed)")
+        ctk.CTkLabel(top_box_header, textvariable=self.top_bw_label_var, font=ctk.CTkFont(size=11, weight="bold"), text_color="#cbd5e1").pack(side="left")
+
+        # 3-button Text Alignment segmented control (Left / Center / Right)
+        align_seg = ctk.CTkFrame(top_box_header, fg_color="#0f172a", corner_radius=8)
+        align_seg.pack(side="right")
+        self._top_align_btns = {}
+        for a_mode in ("left", "center", "right"):
+            icon_img = self._make_align_icon(a_mode)
+            is_sel = (self.top_align == a_mode)
+            btn = ctk.CTkButton(
+                align_seg,
+                text="" if icon_img else a_mode[0].upper(),
+                image=icon_img,
+                width=34,
+                height=28,
+                corner_radius=6,
+                fg_color="#2563eb" if is_sel else "transparent",
+                hover_color="#1d4ed8" if is_sel else "#1e293b",
+                command=lambda m=a_mode: self._set_top_align(m)
+            )
+            btn.pack(side="left", padx=2, pady=2)
+            self._top_align_btns[a_mode] = btn
+
+        top_bw_ctrl = ctk.CTkFrame(top_box_card, fg_color="transparent")
+        top_bw_ctrl.pack(fill="x", padx=10, pady=(0, 10))
+        self.btn_top_bw_minus = ctk.CTkButton(
+            top_bw_ctrl, text="-", width=30, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_bw_minus.pack(side="left", padx=(0, 6))
+
+        self.top_bw_slider = ctk.CTkSlider(
+            top_bw_ctrl, from_=0.40, to=1.00, number_of_steps=60, command=self._on_top_bw_slider_changed
+        )
+        self.top_bw_slider.set(self.top_box_width)
+        self.top_bw_slider.pack(side="left", fill="x", expand=True)
+
+        self.btn_top_bw_plus = ctk.CTkButton(
+            top_bw_ctrl, text="+", width=30, height=28,
+            font=ctk.CTkFont(size=15, weight="bold"), fg_color="#2b3245", hover_color="#3b445c", corner_radius=6
+        )
+        self.btn_top_bw_plus.pack(side="right", padx=(6, 0))
+
+        self._attach_button_repeat(self.btn_top_bw_minus, self._step_top_bw_minus)
+        self._attach_button_repeat(self.btn_top_bw_plus, self._step_top_bw_plus)
+        self._disable_slider_scroll(self.top_bw_slider, self.left_frame)
+        self._make_card_collapsible(top_box_card, "sec_top_box", "Box Width & Alignment", top_box_header, [top_bw_ctrl])
+
+        self._register_section_body("sec_top_title", self.clipper_container.winfo_children()[self._sec_top_start_idx:])
+
         # 3. Subtitles & Captions / Lyrics
         self._create_collapsible_section_header(
             self.clipper_container, "sec3", "3. Subtitles & Lyrics (.srt, .ass, .lrc)"
@@ -1388,87 +1664,106 @@ class StudioClipperApp(ctk.CTk):
         self._attach_button_repeat(self.btn_size_plus, lambda: self._step_font_size(2))
         self._register_section_body("sec3_style", self.clipper_container.winfo_children()[_sec3_style_idx:])
 
-        # Subtitle Vertical Position (Y) Card
+        # Subtitle Vertical Position (Y) Card (Shorts & Video in px)
         sub_pos_card = ctk.CTkFrame(self.clipper_container, fg_color="#181c27", corner_radius=8)
         sub_pos_card.pack(fill="x", pady=(0, 14), padx=2)
 
         sub_pos_header = ctk.CTkFrame(sub_pos_card, fg_color="transparent")
         sub_pos_header.pack(fill="x", padx=10, pady=(8, 4))
 
-        pct_val = int(round(self.sub_pos_y * 100))
-        self.sub_pos_label_var = ctk.StringVar(value=f"Vertical Position (Y): {pct_val}%")
         ctk.CTkLabel(
             sub_pos_header,
-            textvariable=self.sub_pos_label_var,
+            text="Caption Vertical Position (Y)",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#cbd5e1"
         ).pack(side="left")
 
-        SUB_POS_PRESETS = [
-            "✨ Above Padding (15%)",
-            "🖤 Inside Bottom Bar (6%)",
-            "🎯 Screen Center (50%)",
-            "⬆️ Upper Third (75%)",
-            "🔝 Top Edge (85%)",
-            "⚙️ Custom Position"
-        ]
-        self.sub_pos_menu = ctk.CTkOptionMenu(
-            sub_pos_header,
-            values=SUB_POS_PRESETS,
-            width=175,
-            command=self._on_sub_pos_preset_selected
+        sub_pos_body = ctk.CTkFrame(sub_pos_card, fg_color="transparent")
+        sub_pos_body.pack(fill="x", padx=10, pady=(2, 10))
+
+        def _build_sub_pos_row(title_prefix: str, init_px: int, on_change, on_minus, on_plus):
+            lbl_var = ctk.StringVar(value=f"{title_prefix}: {init_px}px")
+            ctk.CTkLabel(
+                sub_pos_body,
+                textvariable=lbl_var,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color="#94a3b8"
+            ).pack(anchor="w", pady=(4, 2))
+
+            ctrl = ctk.CTkFrame(sub_pos_body, fg_color="transparent")
+            ctrl.pack(fill="x", pady=(0, 4))
+
+            btn_m = ctk.CTkButton(
+                ctrl,
+                text="-",
+                width=30,
+                height=28,
+                font=ctk.CTkFont(size=15, weight="bold"),
+                fg_color="#2b3245",
+                hover_color="#3b445c",
+                corner_radius=6
+            )
+            btn_m.pack(side="left", padx=(0, 6))
+
+            slider = ctk.CTkSlider(
+                ctrl,
+                from_=0,
+                to=260,
+                number_of_steps=260,
+                command=on_change
+            )
+            slider.set(init_px)
+            slider.pack(side="left", fill="x", expand=True)
+
+            btn_p = ctk.CTkButton(
+                ctrl,
+                text="+",
+                width=30,
+                height=28,
+                font=ctk.CTkFont(size=15, weight="bold"),
+                fg_color="#2b3245",
+                hover_color="#3b445c",
+                corner_radius=6
+            )
+            btn_p.pack(side="right", padx=(6, 0))
+
+            self._attach_button_repeat(btn_m, on_minus)
+            self._attach_button_repeat(btn_p, on_plus)
+            self._disable_slider_scroll(slider, self.left_frame)
+            return lbl_var, slider, btn_m, btn_p
+
+        (
+            self.sub_pos_shorts_label_var,
+            self.sub_pos_shorts_slider,
+            self.btn_sub_pos_shorts_minus,
+            self.btn_sub_pos_shorts_plus,
+        ) = _build_sub_pos_row(
+            "Caption Vertical Position (Shorts)",
+            self.sub_pos_shorts_px,
+            self._on_sub_pos_shorts_slider_changed,
+            self._step_sub_pos_shorts_minus,
+            self._step_sub_pos_shorts_plus,
         )
-        self.sub_pos_menu.pack(side="right")
-        self.caption_pos_menu = self.sub_pos_menu  # backward-compatibility alias
 
-        # Slider row with [-] and [+] nudge buttons
-        sub_pos_ctrl_frame = ctk.CTkFrame(sub_pos_card, fg_color="transparent")
-        sub_pos_ctrl_frame.pack(fill="x", padx=10, pady=(0, 10))
-
-        self.btn_sub_pos_minus = ctk.CTkButton(
-            sub_pos_ctrl_frame,
-            text="-",
-            width=30,
-            height=28,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color="#2b3245",
-            hover_color="#3b445c",
-            corner_radius=6
+        (
+            self.sub_pos_video_label_var,
+            self.sub_pos_video_slider,
+            self.btn_sub_pos_video_minus,
+            self.btn_sub_pos_video_plus,
+        ) = _build_sub_pos_row(
+            "Caption Vertical Position (Video)",
+            self.sub_pos_video_px,
+            self._on_sub_pos_video_slider_changed,
+            self._step_sub_pos_video_minus,
+            self._step_sub_pos_video_plus,
         )
-        self.btn_sub_pos_minus.pack(side="left", padx=(0, 6))
 
-        self.sub_pos_slider = ctk.CTkSlider(
-            sub_pos_ctrl_frame,
-            from_=0.0,
-            to=0.90,
-            number_of_steps=90,
-            command=self._on_sub_pos_slider_changed
-        )
-        self.sub_pos_slider.set(self.sub_pos_y)
-        self.sub_pos_slider.pack(side="left", fill="x", expand=True)
-
-        self.btn_sub_pos_plus = ctk.CTkButton(
-            sub_pos_ctrl_frame,
-            text="+",
-            width=30,
-            height=28,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color="#2b3245",
-            hover_color="#3b445c",
-            corner_radius=6
-        )
-        self.btn_sub_pos_plus.pack(side="right", padx=(6, 0))
-
-        self._attach_button_repeat(self.btn_sub_pos_minus, self._step_sub_pos_minus)
-        self._attach_button_repeat(self.btn_sub_pos_plus, self._step_sub_pos_plus)
-        self._disable_slider_scroll(self.sub_pos_slider, self.left_frame)
-        self._sync_sub_pos_menu_preset(pct_val)
         self._make_card_collapsible(
             sub_pos_card,
             "sec3_pos",
-            "Vertical Position (Y)",
+            "Caption Vertical Position (Y)",
             sub_pos_header,
-            [sub_pos_ctrl_frame],
+            [sub_pos_body],
         )
 
         # Subtitle Text Flow / Layout Card (Word Wrap vs Overflow)
@@ -2463,6 +2758,17 @@ class StudioClipperApp(ctk.CTk):
         cookie_text = "🍪 cookies.txt active" if has_cookies else "🍪 Import cookies.txt"
         cookie_color = "#15803d" if has_cookies else "#334155"
 
+        self.btn_login_yt = ctk.CTkButton(
+            ret_btn_row,
+            text="🔑 Login to YouTube",
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#dc2626",
+            hover_color="#b91c1c",
+            command=self._login_to_youtube
+        )
+        self.btn_login_yt.pack(side="left", padx=(0, 8))
+
         self.btn_import_cookies = ctk.CTkButton(
             ret_btn_row,
             text=cookie_text,
@@ -2549,6 +2855,162 @@ class StudioClipperApp(ctk.CTk):
         except Exception as e:
             messagebox.showerror("Error Opening Folder", str(e))
 
+    def _apply_yt_cookies_active(self, dest: Path, status_text: str):
+        """Updates UI and config after cookies.txt is saved or imported."""
+        if hasattr(self, "btn_import_cookies"):
+            self.btn_import_cookies.configure(
+                text="🍪 cookies.txt active",
+                fg_color="#15803d"
+            )
+        if hasattr(self, "yt_cleanup_status_lbl"):
+            self.yt_cleanup_status_lbl.configure(
+                text=status_text,
+                text_color="#4ade80"
+            )
+        if hasattr(self, "youtube_config"):
+            self.youtube_config["cookies_file"] = str(dest)
+            self._save_persistent_config()
+
+    def _login_to_youtube(self):
+        """Opens Chrome directly to YouTube Sign-In and saves authenticated cookies to cookies.txt."""
+        proc, browser_name, err = launch_youtube_login_browser(YT_CHROME_PROFILE_DIR)
+        if not proc or not browser_name:
+            messagebox.showerror("Browser Not Found", err)
+            return
+
+        if hasattr(self, "yt_cleanup_status_lbl"):
+            self.yt_cleanup_status_lbl.configure(
+                text="🌐 Waiting for YouTube login...",
+                text_color="#38bdf8"
+            )
+
+        modal = ctk.CTkToplevel(self)
+        modal.title("Login to YouTube")
+        modal.geometry("440x215")
+        modal.resizable(False, False)
+        modal.transient(self)
+        modal.grab_set()
+
+        state = {"done": False}
+
+        info_lbl = ctk.CTkLabel(
+            modal,
+            text=(
+                "YouTube Sign-In has opened in a dedicated Chrome window.\n\n"
+                "1. Sign in with your Google / YouTube email in that window.\n"
+                "2. Once logged in, click 'Save Cookies' below\n"
+                "   (or simply close the Chrome window)."
+            ),
+            font=ctk.CTkFont(size=13),
+            justify="left",
+            wraplength=400,
+        )
+        info_lbl.pack(padx=20, pady=(18, 14), anchor="w")
+
+        status_lbl = ctk.CTkLabel(
+            modal,
+            text="Waiting for you to sign in...",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8",
+        )
+        status_lbl.pack(padx=20, pady=(0, 12), anchor="w")
+
+        btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+
+        def _finish_save(from_auto_close: bool = False):
+            if state["done"]:
+                return
+            dest = BASE_DIR / "cookies.txt"
+            try:
+                ok, count, msg = export_youtube_cookies_from_profile(
+                    YT_CHROME_PROFILE_DIR,
+                    dest,
+                    browser_name,
+                    cdp_port=getattr(proc, "_cdp_port", None),
+                )
+            except Exception as e:
+                ok, count, msg = False, 0, f"Failed to export cookies: {e}"
+            if ok:
+                state["done"] = True
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                if modal.winfo_exists():
+                    modal.destroy()
+                self._apply_yt_cookies_active(
+                    dest, f"✅ YouTube login saved ({count} cookies)"
+                )
+                messagebox.showinfo(
+                    "YouTube Login Saved",
+                    f"{msg}\n\nYour YouTube downloads will now use this logged-in session automatically."
+                )
+            else:
+                if from_auto_close:
+                    state["done"] = True
+                    if modal.winfo_exists():
+                        modal.destroy()
+                    if count > 0:
+                        self._apply_yt_cookies_active(dest, "⚠️ Cookies saved (sign-in not detected)")
+                    elif hasattr(self, "yt_cleanup_status_lbl"):
+                        self.yt_cleanup_status_lbl.configure(
+                            text="⚠️ YouTube login cancelled or incomplete",
+                            text_color="#fbbf24"
+                        )
+                    messagebox.showwarning("Login Incomplete", msg)
+                else:
+                    status_lbl.configure(text=msg, text_color="#fbbf24")
+
+        def _cancel():
+            state["done"] = True
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if modal.winfo_exists():
+                modal.destroy()
+            if hasattr(self, "yt_cleanup_status_lbl"):
+                has_cookies = (BASE_DIR / "cookies.txt").exists() and (BASE_DIR / "cookies.txt").stat().st_size > 0
+                self.yt_cleanup_status_lbl.configure(
+                    text="✅ Anti-bot cookies ready" if has_cookies else "",
+                    text_color="#4ade80" if has_cookies else "#38bdf8"
+                )
+
+        ctk.CTkButton(
+            btn_row,
+            text="✅ I'm Logged In — Save Cookies",
+            height=32,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#15803d",
+            hover_color="#166534",
+            command=lambda: _finish_save(False),
+        ).pack(side="left", padx=(0, 10))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            height=32,
+            width=90,
+            fg_color="#334155",
+            hover_color="#1e293b",
+            command=_cancel,
+        ).pack(side="left")
+
+        modal.protocol("WM_DELETE_WINDOW", _cancel)
+
+        def _poll_browser():
+            if state["done"] or not modal.winfo_exists():
+                return
+            if proc.poll() is not None:
+                _finish_save(True)
+                return
+            modal.after(800, _poll_browser)
+
+        modal.after(800, _poll_browser)
+
     def _import_yt_cookies(self):
         """Allows user to select and import a cookies.txt file to bypass YouTube bot detection."""
         fpath = filedialog.askopenfilename(
@@ -2560,20 +3022,7 @@ class StudioClipperApp(ctk.CTk):
         try:
             dest = BASE_DIR / "cookies.txt"
             shutil.copy2(fpath, str(dest))
-            if hasattr(self, "btn_import_cookies"):
-                self.btn_import_cookies.configure(
-                    text="🍪 cookies.txt active",
-                    fg_color="#15803d"
-                )
-            if hasattr(self, "yt_cleanup_status_lbl"):
-                self.yt_cleanup_status_lbl.configure(
-                    text="✅ cookies.txt imported successfully!",
-                    text_color="#4ade80"
-                )
-            # Update configuration
-            if hasattr(self, "youtube_config"):
-                self.youtube_config["cookies_file"] = str(dest)
-                self._save_persistent_config()
+            self._apply_yt_cookies_active(dest, "✅ cookies.txt imported successfully!")
             messagebox.showinfo(
                 "Cookies Imported",
                 "YouTube cookies.txt imported successfully!\n\n"
@@ -3364,6 +3813,20 @@ class StudioClipperApp(ctk.CTk):
                     "video_volume": getattr(self, "current_video_vol", 1.0),
                     "video_speed": getattr(self, "current_video_speed", 1.0),
                 },
+                # Section 2B: Top Title Overlay Configuration
+                "top_title": {
+                    "enabled": self.top_title_switch_var.get() if hasattr(self, "top_title_switch_var") else getattr(self, "saved_top_enabled", True),
+                    "text": self.top_title_entry.get().strip() if hasattr(self, "top_title_entry") else getattr(self, "saved_top_text", ""),
+                    "style": self.top_style_menu.get() if hasattr(self, "top_style_menu") else getattr(self, "saved_top_style", "✨ Soothe White Light (Soft Clean Glow)"),
+                    "font": self._get_selected_top_font_name(),
+                    "size": self.top_size_menu.get() if hasattr(self, "top_size_menu") else getattr(self, "saved_top_size", "24pt (Medium+)"),
+                    "border": self._get_selected_top_border(),
+                    "position": self.top_pos_menu.get() if hasattr(self, "top_pos_menu") else "🔝 Top Padding (6%)",
+                    "pos_y": getattr(self, "top_pos_y", 0.06),
+                    "overflow": self.top_overflow_var.get() if hasattr(self, "top_overflow_var") else getattr(self, "saved_top_overflow", False),
+                    "align": getattr(self, "top_align", "center"),
+                    "box_width": getattr(self, "top_box_width", 0.90),
+                },
                 # Section 3: Universal Subtitles Configuration
                 "subtitles": {
                     "enabled": sub_on,
@@ -3374,6 +3837,8 @@ class StudioClipperApp(ctk.CTk):
                     "border": cap_border,
                     "position": cap_pos,
                     "pos_y": getattr(self, "sub_pos_y", 0.15),
+                    "pos_y_shorts_px": int(getattr(self, "sub_pos_shorts_px", 43)),
+                    "pos_y_video_px": int(getattr(self, "sub_pos_video_px", 25)),
                     "overflow": self.caption_overflow_var.get() if hasattr(self, "caption_overflow_var") else getattr(self, "saved_caption_overflow", False)
                 },
                 # Section 4: Universal Music & Volume Configuration
@@ -3848,57 +4313,49 @@ class StudioClipperApp(ctk.CTk):
         self._update_cli_display()
         self._save_persistent_config()
 
-    def _on_sub_pos_slider_changed(self, value, refresh=True):
-        self.sub_pos_y = round(float(value), 3)
-        pct = int(round(self.sub_pos_y * 100))
-        self.sub_pos_label_var.set(f"Vertical Position (Y): {pct}%")
-        self._sync_sub_pos_menu_preset(pct)
+    def _get_sub_margin_v(self, is_long: bool) -> int:
+        if is_long:
+            return max(0, min(260, int(getattr(self, "sub_pos_video_px", 25))))
+        return max(0, min(260, int(getattr(self, "sub_pos_shorts_px", 43))))
+
+    def _update_sub_pos_px(self, kind: str, value, refresh: bool = True):
+        px = max(0, min(260, int(round(float(value)))))
+        if kind == "shorts":
+            self.sub_pos_shorts_px = px
+            self.sub_pos_shorts_label_var.set(f"Caption Vertical Position (Shorts): {px}px")
+        else:
+            self.sub_pos_video_px = px
+            self.sub_pos_video_label_var.set(f"Caption Vertical Position (Video): {px}px")
         if refresh:
             self._render_visual_crop()
             self._update_cli_display()
             self._save_persistent_config()
 
-    def _step_sub_pos_minus(self):
-        new_val = max(0.0, round(self.sub_pos_y - 0.01, 3))
-        self.sub_pos_slider.set(new_val)
-        self._on_sub_pos_slider_changed(new_val)
+    def _on_sub_pos_shorts_slider_changed(self, value, refresh=True):
+        self._update_sub_pos_px("shorts", value, refresh=refresh)
 
-    def _step_sub_pos_plus(self):
-        new_val = min(0.90, round(self.sub_pos_y + 0.01, 3))
-        self.sub_pos_slider.set(new_val)
-        self._on_sub_pos_slider_changed(new_val)
+    def _step_sub_pos_shorts_minus(self):
+        new_val = max(0, int(getattr(self, "sub_pos_shorts_px", 43)) - 1)
+        self.sub_pos_shorts_slider.set(new_val)
+        self._update_sub_pos_px("shorts", new_val)
 
-    def _on_sub_pos_preset_selected(self, choice: str):
-        if "15%" in choice or "Above Padding" in choice:
-            target = 0.15
-        elif "6%" in choice or "Inside Bottom" in choice:
-            target = 0.06
-        elif "50%" in choice or "Center" in choice:
-            target = 0.50
-        elif "75%" in choice or "Upper" in choice:
-            target = 0.75
-        elif "85%" in choice or "Top" in choice:
-            target = 0.85
-        else:
-            target = self.sub_pos_y
-        self.sub_pos_slider.set(target)
-        self._on_sub_pos_slider_changed(target)
+    def _step_sub_pos_shorts_plus(self):
+        new_val = min(260, int(getattr(self, "sub_pos_shorts_px", 43)) + 1)
+        self.sub_pos_shorts_slider.set(new_val)
+        self._update_sub_pos_px("shorts", new_val)
 
-    def _sync_sub_pos_menu_preset(self, pct: int):
-        if not hasattr(self, "sub_pos_menu"):
-            return
-        if pct == 15:
-            self.sub_pos_menu.set("✨ Above Padding (15%)")
-        elif pct == 6:
-            self.sub_pos_menu.set("🖤 Inside Bottom Bar (6%)")
-        elif pct == 50:
-            self.sub_pos_menu.set("🎯 Screen Center (50%)")
-        elif pct == 75:
-            self.sub_pos_menu.set("⬆️ Upper Third (75%)")
-        elif pct == 85:
-            self.sub_pos_menu.set("🔝 Top Edge (85%)")
-        else:
-            self.sub_pos_menu.set("⚙️ Custom Position")
+    def _on_sub_pos_video_slider_changed(self, value, refresh=True):
+        self._update_sub_pos_px("video", value, refresh=refresh)
+
+    def _step_sub_pos_video_minus(self):
+        new_val = max(0, int(getattr(self, "sub_pos_video_px", 25)) - 1)
+        self.sub_pos_video_slider.set(new_val)
+        self._update_sub_pos_px("video", new_val)
+
+    def _step_sub_pos_video_plus(self):
+        new_val = min(260, int(getattr(self, "sub_pos_video_px", 25)) + 1)
+        self.sub_pos_video_slider.set(new_val)
+        self._update_sub_pos_px("video", new_val)
 
     def _on_caption_overflow_toggle(self):
         is_overflow = bool(self.caption_overflow_var.get())
@@ -3923,6 +4380,203 @@ class StudioClipperApp(ctk.CTk):
         self._render_visual_crop()
         self._update_cli_display()
         self._save_persistent_config()
+
+    # --- Top Title Overlay Helpers ---
+    def _get_selected_top_font_size(self) -> int:
+        val = self.top_size_menu.get().strip() if hasattr(self, "top_size_menu") else getattr(self, "saved_top_size", "24pt (Medium+)")
+        digits = ''.join(c for c in val if c.isdigit())
+        if digits:
+            try:
+                sz = int(digits)
+                if 10 <= sz <= 72:
+                    return sz
+            except Exception:
+                pass
+        return 24
+
+    def _get_selected_top_font_name(self) -> str:
+        if hasattr(self, "top_font_menu"):
+            return self.top_font_menu.get().strip()
+        return getattr(self, "saved_top_font", "Kohinoor Devanagari")
+
+    def _get_selected_top_border(self) -> str:
+        if hasattr(self, "top_border_menu"):
+            return self.top_border_menu.get().strip()
+        return getattr(self, "saved_top_border", "Bold Border (Thick 3.2px)")
+
+    def _step_top_font_size(self, delta: int):
+        cur_sz = self._get_selected_top_font_size()
+        new_sz = max(12, min(50, cur_sz + delta))
+        matching_label = None
+        for opt in FONT_SIZE_OPTIONS:
+            if f"{new_sz}pt" in opt:
+                matching_label = opt
+                break
+        if not matching_label:
+            matching_label = f"{new_sz}pt"
+            vals = list(self.top_size_menu.cget("values"))
+            if matching_label not in vals:
+                vals.append(matching_label)
+                vals.sort(key=lambda s: int(''.join(c for c in s if c.isdigit()) or 0))
+                self.top_size_menu.configure(values=vals)
+        self.top_size_menu.set(matching_label)
+        self._render_visual_crop()
+        self._update_cli_display()
+        self._save_persistent_config()
+
+    def _on_top_pos_slider_changed(self, value, refresh=True):
+        self.top_pos_y = round(float(value), 3)
+        pct = int(round(self.top_pos_y * 100))
+        self.top_pos_label_var.set(f"Top Vertical Position (Y): {pct}%")
+        self._sync_top_pos_menu_preset(pct)
+        if refresh:
+            self._render_visual_crop()
+            self._update_cli_display()
+            self._save_persistent_config()
+
+    def _step_top_pos_minus(self):
+        new_val = max(0.0, round(self.top_pos_y - 0.01, 3))
+        self.top_pos_slider.set(new_val)
+        self._on_top_pos_slider_changed(new_val)
+
+    def _step_top_pos_plus(self):
+        new_val = min(0.90, round(self.top_pos_y + 0.01, 3))
+        self.top_pos_slider.set(new_val)
+        self._on_top_pos_slider_changed(new_val)
+
+    def _on_top_pos_preset_selected(self, choice: str):
+        if "6%" in choice or "Top Padding" in choice:
+            target = 0.06
+        elif "14%" in choice or "Upper Video" in choice:
+            target = 0.14
+        elif "25%" in choice or "Upper Third" in choice:
+            target = 0.25
+        elif "45%" in choice or "Center" in choice:
+            target = 0.45
+        else:
+            target = self.top_pos_y
+        self.top_pos_slider.set(target)
+        self._on_top_pos_slider_changed(target)
+
+    def _sync_top_pos_menu_preset(self, pct: int):
+        if not hasattr(self, "top_pos_menu"):
+            return
+        if pct == 6:
+            self.top_pos_menu.set("🔝 Top Padding (6%)")
+        elif pct == 14:
+            self.top_pos_menu.set("✨ Upper Video Edge (14%)")
+        elif pct == 25:
+            self.top_pos_menu.set("⬆️ Upper Third (25%)")
+        elif pct == 45:
+            self.top_pos_menu.set("🎯 Screen Center (45%)")
+        else:
+            self.top_pos_menu.set("⚙️ Custom Position")
+
+    def _on_top_overflow_toggle(self):
+        is_overflow = bool(self.top_overflow_var.get())
+        self._update_top_overflow_ui(is_overflow)
+
+    def _set_top_overflow(self, overflow: bool):
+        self.top_overflow_var.set(overflow)
+        self._update_top_overflow_ui(overflow)
+
+    def _update_top_overflow_ui(self, overflow: bool):
+        if hasattr(self, "top_overflow_label_var"):
+            self.top_overflow_label_var.set(
+                "Title Flow: ⋯ Overflow (Single Line)" if overflow else "Title Flow: ⤹ Word Wrap (Multi-Line)"
+            )
+        if hasattr(self, "btn_top_flow_wrap") and hasattr(self, "btn_top_flow_overflow"):
+            if overflow:
+                self.btn_top_flow_overflow.configure(fg_color="#2563eb", hover_color="#1d4ed8")
+                self.btn_top_flow_wrap.configure(fg_color="#2b3245", hover_color="#3b445c")
+            else:
+                self.btn_top_flow_wrap.configure(fg_color="#2563eb", hover_color="#1d4ed8")
+                self.btn_top_flow_overflow.configure(fg_color="#2b3245", hover_color="#3b445c")
+        self._render_visual_crop()
+        self._update_cli_display()
+        self._save_persistent_config()
+
+    def _make_align_icon(self, align_mode: str):
+        """Creates a crisp 5-bar text alignment CTkImage icon (left / center / right)."""
+        try:
+            size = 18
+            img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            widths = [14, 9, 14, 9, 14]
+            y_positions = [2, 5, 8, 11, 14]
+            for w, y in zip(widths, y_positions):
+                if align_mode == "left":
+                    x0 = 2
+                elif align_mode == "right":
+                    x0 = size - 2 - w
+                else:
+                    x0 = (size - w) // 2
+                d.rectangle([x0, y, x0 + w, y + 1], fill=(241, 245, 249, 255))
+            return ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+        except Exception:
+            return None
+
+    def _set_top_align(self, align_mode: str):
+        self.top_align = align_mode
+        if hasattr(self, "_top_align_btns"):
+            for m, btn in self._top_align_btns.items():
+                is_sel = (m == align_mode)
+                btn.configure(
+                    fg_color="#2563eb" if is_sel else "transparent",
+                    hover_color="#1d4ed8" if is_sel else "#1e293b",
+                )
+        self._render_visual_crop()
+        self._update_cli_display()
+        self._save_persistent_config()
+
+    def _on_top_bw_slider_changed(self, value, refresh=True):
+        self.top_box_width = round(float(value), 2)
+        pct = int(round(self.top_box_width * 100))
+        if hasattr(self, "top_bw_label_var"):
+            self.top_bw_label_var.set(f"Box Width: {pct}% (Bottom-Fixed)")
+        if refresh:
+            self._render_visual_crop()
+            self._update_cli_display()
+            self._save_persistent_config()
+
+    def _step_top_bw_minus(self):
+        new_val = max(0.40, round(self.top_box_width - 0.02, 2))
+        self.top_bw_slider.set(new_val)
+        self._on_top_bw_slider_changed(new_val)
+
+    def _step_top_bw_plus(self):
+        new_val = min(1.00, round(self.top_box_width + 0.02, 2))
+        self.top_bw_slider.set(new_val)
+        self._on_top_bw_slider_changed(new_val)
+
+    def _get_top_title_kwargs(
+        self,
+        override_text: Optional[str] = None,
+        is_long: bool = False,
+        require_explicit: bool = False
+    ) -> Dict[str, Any]:
+        """Returns run_pipeline kwargs for Top Title Overlay."""
+        if is_long:
+            return {"top_title_text": None}
+        if hasattr(self, "top_title_switch_var") and not self.top_title_switch_var.get():
+            return {"top_title_text": None}
+        if override_text is not None:
+            txt = override_text.strip()
+        elif require_explicit:
+            txt = ""
+        else:
+            txt = self.top_title_entry.get().strip() if hasattr(self, "top_title_entry") else ""
+        return {
+            "top_title_text": txt if txt else None,
+            "top_title_style": self.top_style_menu.get() if hasattr(self, "top_style_menu") else "✨ Soothe White Light (Soft Clean Glow)",
+            "top_title_font": self._get_selected_top_font_name(),
+            "top_title_size": self._get_selected_top_font_size(),
+            "top_title_border": self._get_selected_top_border(),
+            "top_title_pos_y": getattr(self, "top_pos_y", 0.06),
+            "top_title_overflow": bool(self.top_overflow_var.get()) if hasattr(self, "top_overflow_var") else False,
+            "top_title_align": getattr(self, "top_align", "center"),
+            "top_title_box_width": getattr(self, "top_box_width", 0.90),
+        }
 
     def _video_vol_step_minus(self):
         new_val = max(0.0, min(3.0, round(self.video_vol_slider.get() - 0.05, 2)))
@@ -4247,6 +4901,160 @@ class StudioClipperApp(ctk.CTk):
         self._sync_to_active_config()
         self._update_cli_display()
 
+    def _draw_preview_text_overlay(
+        self,
+        draw_cap: ImageDraw.ImageDraw,
+        rx1: int,
+        ry1: int,
+        frame_w: int,
+        frame_h: int,
+        text: str,
+        font_nm: str,
+        font_sz: int,
+        border_str: str,
+        style_sel: str,
+        pos_frac: float,
+        is_overflow: bool,
+        align_top: bool = False,
+        align_mode: str = "center",
+        box_width_frac: float = 0.90,
+        draw_box_guide: bool = False
+    ) -> None:
+        """Draws either a bottom caption or bottom-anchored top title overlay onto the preview frame."""
+        preview_font_sz = max(8, min(36, int(round(font_sz * (frame_h / 420.0)))))
+        cap_font = get_pillow_font(font_nm, preview_font_sz)
+        if not cap_font:
+            try:
+                cap_font = ImageFont.load_default()
+            except Exception:
+                cap_font = None
+
+        clamped_bw = max(0.35, min(1.0, float(box_width_frac)))
+        box_w = max(24, int(round(frame_w * clamped_bw)))
+        box_left = rx1 + (frame_w - box_w) // 2
+
+        def _measure_w(s: str) -> int:
+            try:
+                b = draw_cap.textbbox((0, 0), s, font=cap_font)
+                return b[2] - b[0]
+            except Exception:
+                return len(s) * int(preview_font_sz * 0.6)
+
+        if is_overflow:
+            text_lines = [text]
+        else:
+            words = text.split()
+            text_lines = []
+            cur_line = ""
+            for w in words:
+                cand = f"{cur_line} {w}".strip() if cur_line else w
+                if _measure_w(cand) <= box_w or not cur_line:
+                    cur_line = cand
+                else:
+                    text_lines.append(cur_line)
+                    cur_line = w
+            if cur_line:
+                text_lines.append(cur_line)
+            if not text_lines:
+                text_lines = [text]
+
+        line_metrics = []
+        for line_str in text_lines:
+            try:
+                bbox = draw_cap.textbbox((0, 0), line_str, font=cap_font)
+                lw = bbox[2] - bbox[0]
+                lh = bbox[3] - bbox[1]
+            except Exception:
+                lw = len(line_str) * int(preview_font_sz * 0.6)
+                lh = preview_font_sz + 4
+            line_metrics.append((lw, lh))
+
+        line_step = preview_font_sz + 4
+        total_th = len(text_lines) * line_step
+        clamped_frac = max(0.0, min(0.92, pos_frac))
+        dist_px = int(round(frame_h * clamped_frac))
+        if align_top:
+            # Bottom-anchored: bottom edge stays fixed at dist_px from top, height grows upward
+            base_ty = ry1 + dist_px - total_th
+        else:
+            base_ty = ry1 + frame_h - dist_px - total_th
+        base_ty = max(ry1 + 4, min(ry1 + frame_h - total_th - 4, base_ty))
+
+        if draw_box_guide:
+            draw_cap.rectangle(
+                [box_left, base_ty - 2, box_left + box_w, base_ty + total_th + 2],
+                outline=(96, 165, 250, 120),
+                width=1
+            )
+
+        if "Yellow" in style_sel:
+            text_col = (255, 240, 0, 255)
+        elif "Cyan" in style_sel or "Aqua" in style_sel:
+            text_col = (34, 211, 238, 255)
+        elif "Golden" in style_sel:
+            text_col = (255, 215, 58, 255)
+        elif "Lime" in style_sel:
+            text_col = (126, 255, 50, 255)
+        else:
+            text_col = (255, 255, 255, 255)
+
+        cb_lower = border_str.lower()
+        is_box = "box" in cb_lower or "pill" in cb_lower or ("auto" in cb_lower and "pill box" in style_sel.lower())
+        is_no_border = "no border" in cb_lower or "none" in cb_lower
+        is_small = "small" in cb_lower or "thin" in cb_lower or "1.0" in cb_lower
+        is_bold = "bold" in cb_lower or "thick" in cb_lower or "3.2" in cb_lower
+        is_heavy = "heavy" in cb_lower or "extra thick" in cb_lower or "4.5" in cb_lower
+
+        a_lower = (align_mode or "center").lower()
+        for l_idx, line_str in enumerate(text_lines):
+            lw, lh = line_metrics[l_idx]
+            if a_lower == "left":
+                tx = box_left + 2
+            elif a_lower == "right":
+                tx = box_left + max(2, box_w - lw - 2)
+            else:
+                tx = box_left + max(2, (box_w - lw) // 2)
+            ty = base_ty + l_idx * line_step
+
+            if is_box:
+                pill_pad_x = max(6, int(preview_font_sz * 0.6))
+                pill_pad_y = max(3, int(preview_font_sz * 0.25))
+                draw_cap.rounded_rectangle(
+                    [tx - pill_pad_x, ty - pill_pad_y, tx + lw + pill_pad_x, ty + lh + pill_pad_y + 2],
+                    radius=max(3, int(preview_font_sz * 0.4)),
+                    fill=(10, 15, 25, 215),
+                    outline=(55, 65, 81, 255),
+                    width=1
+                )
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            elif is_no_border:
+                draw_cap.text((tx + 1, ty + 1), line_str, font=cap_font, fill=(0, 0, 0, 90))
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            elif is_small:
+                for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                    draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 220))
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            elif is_bold:
+                for ox in range(-2, 3):
+                    for oy in range(-2, 3):
+                        if ox != 0 or oy != 0:
+                            draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            elif is_heavy:
+                for ox in range(-3, 4):
+                    for oy in range(-3, 4):
+                        if ox * ox + oy * oy <= 9 and (ox != 0 or oy != 0):
+                            draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            else:
+                if "Soothe White" in style_sel and "auto" in cb_lower:
+                    for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (0, 3)]:
+                        draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(15, 23, 42, 170))
+                else:
+                    for ox, oy in [(-1, -1), (1, -1), (-1, 1), (1, 1), (0, 1), (0, -1), (1, 0), (-1, 0)]:
+                        draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
+                draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+
     def _render_visual_crop(self):
         """Draws visual crop dynamically supporting Shorts (9:16, 1:1, 4:5) and Videos (16:9, etc.)."""
         target_display_w = 480
@@ -4269,7 +5077,7 @@ class StudioClipperApp(ctk.CTk):
         cap_style_val = self.caption_style_menu.get() if hasattr(self, "caption_style_menu") else "✨ Soothe White Light (Soft Clean Glow)"
         cap_font_val = self._get_selected_font_name()
         cap_border_val = self._get_selected_caption_border()
-        sub_y_val = getattr(self, "sub_pos_y", 0.15)
+        sub_y_val = self._get_sub_margin_v(is_long=(self.active_mode == "videos")) / 288.0
         base_frame = self.base_frame_image
         mode_label = "📱 Shorts" if self.active_mode == "shorts" else "🎬 Videos"
 
@@ -4437,122 +5245,44 @@ class StudioClipperApp(ctk.CTk):
                 if fade_bottom < vid_disp_h:
                     d_bg.rectangle([rx1, ry1 + pad_t_px + fade_bottom, rx2, ry1 + pad_t_px + vid_disp_h], fill=(0, 0, 0, max_alpha))
 
-            # Draw sample caption text on preview
+            # Draw sample caption text & top title overlay on preview
             draw_cap = ImageDraw.Draw(bg)
-            sample_text = "सिद्धि तो है। हम बढ़ रहे हैं"
-            is_overflow = bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
+            self._draw_preview_text_overlay(
+                draw_cap=draw_cap,
+                rx1=rx1,
+                ry1=ry1,
+                frame_w=frame_w,
+                frame_h=frame_h,
+                text="सिद्धि तो है। हम बढ़ रहे हैं",
+                font_nm=self._get_selected_font_name(),
+                font_sz=self._get_selected_font_size(),
+                border_str=self._get_selected_caption_border(),
+                style_sel=cap_style_val,
+                pos_frac=sub_y_val,
+                is_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False,
+                align_top=False,
+            )
 
-            font_nm = self._get_selected_font_name()
-            font_sz = self._get_selected_font_size()
-            cap_border = self._get_selected_caption_border()
-
-            # Proportionally scale font size to preview frame height (base 22pt -> ~13pt at frame_h=252)
-            preview_font_sz = max(8, min(36, int(round(font_sz * (frame_h / 420.0)))))
-            cap_font = get_pillow_font(font_nm, preview_font_sz)
-            if not cap_font:
-                try:
-                    cap_font = ImageFont.load_default()
-                except Exception:
-                    cap_font = None
-
-            # Split lines depending on Overflow mode vs Word Wrap mode
-            if is_overflow:
-                text_lines = [sample_text]
-            else:
-                words = sample_text.split()
-                if len(words) >= 4:
-                    mid = len(words) // 2
-                    text_lines = [" ".join(words[:mid]), " ".join(words[mid:])]
-                else:
-                    text_lines = [sample_text]
-
-            line_metrics = []
-            max_line_w = 0
-            for line_str in text_lines:
-                try:
-                    bbox = draw_cap.textbbox((0, 0), line_str, font=cap_font)
-                    lw = bbox[2] - bbox[0]
-                    lh = bbox[3] - bbox[1]
-                except Exception:
-                    lw = len(line_str) * int(preview_font_sz * 0.6)
-                    lh = preview_font_sz + 4
-                line_metrics.append((lw, lh))
-                if lw > max_line_w:
-                    max_line_w = lw
-
-            line_step = preview_font_sz + 4
-            total_th = len(text_lines) * line_step
-            sub_pos_frac = max(0.0, min(0.92, sub_y_val))
-            dist_from_bottom_px = int(round(frame_h * sub_pos_frac))
-            base_ty = ry1 + frame_h - dist_from_bottom_px - total_th
-            base_ty = max(ry1 + 4, min(ry1 + frame_h - total_th - 4, base_ty))
-
-            style_sel = cap_style_val
-
-            # Primary text color
-            if "Yellow" in style_sel:
-                text_col = (255, 240, 0, 255)
-            elif "Cyan" in style_sel or "Aqua" in style_sel:
-                text_col = (34, 211, 238, 255)
-            elif "Golden" in style_sel:
-                text_col = (255, 215, 58, 255)
-            elif "Lime" in style_sel:
-                text_col = (126, 255, 50, 255)
-            else:
-                text_col = (255, 255, 255, 255)
-
-            # Determine border styling
-            cb_lower = cap_border.lower()
-            is_box = "box" in cb_lower or "pill" in cb_lower or ("auto" in cb_lower and "pill box" in style_sel.lower())
-            is_no_border = "no border" in cb_lower or "none" in cb_lower
-            is_small = "small" in cb_lower or "thin" in cb_lower or "1.0" in cb_lower
-            is_bold = "bold" in cb_lower or "thick" in cb_lower or "3.2" in cb_lower
-            is_heavy = "heavy" in cb_lower or "extra thick" in cb_lower or "4.5" in cb_lower
-
-            for l_idx, line_str in enumerate(text_lines):
-                lw, lh = line_metrics[l_idx]
-                tx = rx1 + max(2, (frame_w - lw) // 2)
-                ty = base_ty + l_idx * line_step
-
-                if is_box:
-                    pill_pad_x = max(6, int(preview_font_sz * 0.6))
-                    pill_pad_y = max(3, int(preview_font_sz * 0.25))
-                    draw_cap.rounded_rectangle(
-                        [tx - pill_pad_x, ty - pill_pad_y, tx + lw + pill_pad_x, ty + lh + pill_pad_y + 2],
-                        radius=max(3, int(preview_font_sz * 0.4)),
-                        fill=(10, 15, 25, 215),
-                        outline=(55, 65, 81, 255),
-                        width=1
-                    )
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
-                elif is_no_border:
-                    # Clean text with soft 1px shadow
-                    draw_cap.text((tx + 1, ty + 1), line_str, font=cap_font, fill=(0, 0, 0, 90))
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
-                elif is_small:
-                    for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                        draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 220))
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
-                elif is_bold:
-                    for ox in range(-2, 3):
-                        for oy in range(-2, 3):
-                            if ox != 0 or oy != 0:
-                                draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
-                elif is_heavy:
-                    for ox in range(-3, 4):
-                        for oy in range(-3, 4):
-                            if ox * ox + oy * oy <= 9 and (ox != 0 or oy != 0):
-                                draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
-                else:  # Standard / Medium or Auto Preset
-                    if "Soothe White" in style_sel and "auto" in cb_lower:
-                        for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (0, 3)]:
-                            draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(15, 23, 42, 170))
-                    else:
-                        for ox, oy in [(-1, -1), (1, -1), (-1, 1), (1, 1), (0, 1), (0, -1), (1, 0), (-1, 0)]:
-                            draw_cap.text((tx + ox, ty + oy), line_str, font=cap_font, fill=(0, 0, 0, 255))
-                    draw_cap.text((tx, ty), line_str, font=cap_font, fill=text_col)
+            if hasattr(self, "top_title_switch_var") and self.top_title_switch_var.get():
+                top_preview_txt = (self.top_title_entry.get().strip() if hasattr(self, "top_title_entry") else "") or "3 घंटे जाप का असली सच"
+                self._draw_preview_text_overlay(
+                    draw_cap=draw_cap,
+                    rx1=rx1,
+                    ry1=ry1,
+                    frame_w=frame_w,
+                    frame_h=frame_h,
+                    text=top_preview_txt,
+                    font_nm=self._get_selected_top_font_name(),
+                    font_sz=self._get_selected_top_font_size(),
+                    border_str=self._get_selected_top_border(),
+                    style_sel=self.top_style_menu.get() if hasattr(self, "top_style_menu") else cap_style_val,
+                    pos_frac=getattr(self, "top_pos_y", 0.06),
+                    is_overflow=bool(self.top_overflow_var.get()) if hasattr(self, "top_overflow_var") else False,
+                    align_top=True,
+                    align_mode=getattr(self, "top_align", "center"),
+                    box_width_frac=getattr(self, "top_box_width", 0.90),
+                    draw_box_guide=True,
+                )
 
             # Glowing frame outline
             outline_col = (99, 102, 241, 255) if self.active_mode == "shorts" else (56, 189, 248, 255)
@@ -4714,8 +5444,8 @@ class StudioClipperApp(ctk.CTk):
             parts.append(f'--caption-style "{cap_style}"')
             cap_border = self._get_selected_caption_border()
             parts.append(f'--caption-border "{cap_border}"')
-            sub_y = getattr(self, "sub_pos_y", 0.15)
-            parts.append(f'--sub-pos-y {sub_y:.2f}')
+            sub_px = self._get_sub_margin_v(is_long=(self.active_mode == "videos"))
+            parts.append(f'--sub-margin {sub_px}')
             if hasattr(self, "caption_overflow_var") and self.caption_overflow_var.get():
                 parts.append('--caption-overflow')
 
@@ -4809,7 +5539,7 @@ class StudioClipperApp(ctk.CTk):
             font_nm = self._get_selected_font_name()
             font_sz = self._get_selected_font_size()
             cap_border = self._get_selected_caption_border()
-            sub_y = getattr(self, "sub_pos_y", 0.15)
+            sub_margin_px = self._get_sub_margin_v(is_long=(self.active_mode == "videos"))
 
             use_noise = (self.yt_noise_removal_var.get() if hasattr(self, "yt_noise_removal_var") and getattr(self, "yt_enabled", False) else False)
             noise_int = getattr(self, "yt_noise_intensity", "Medium")
@@ -4838,14 +5568,15 @@ class StudioClipperApp(ctk.CTk):
                 fade_opacity=fade_o,
                 fade_intensity=fade_i,
                 fade_pos_y=fade_y,
-                sub_margin_v=None,
+                sub_margin_v=sub_margin_px,
                 audio_path=audio if use_audio else None,
-                sub_pos_y=sub_y,
+                sub_pos_y=None,
                 noise_removal=use_noise,
                 noise_intensity=noise_int,
                 video_volume=getattr(self, "current_video_vol", 1.0),
                 video_speed=getattr(self, "current_video_speed", 1.0),
-                caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
+                caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False,
+                **self._get_top_title_kwargs(is_long=(self.active_mode == "videos"))
             )
 
             preview_path = preview_file
@@ -4934,7 +5665,7 @@ class StudioClipperApp(ctk.CTk):
             font_nm = self._get_selected_font_name()
             font_sz = self._get_selected_font_size()
             cap_border = self._get_selected_caption_border()
-            sub_y = getattr(self, "sub_pos_y", 0.15)
+            sub_margin_px = self._get_sub_margin_v(is_long=(self.active_mode == "videos"))
 
             def cancel_checker():
                 return self.is_cancelled
@@ -4981,17 +5712,18 @@ class StudioClipperApp(ctk.CTk):
                 fade_opacity=fade_o,
                 fade_intensity=fade_i,
                 fade_pos_y=fade_y,
-                sub_margin_v=None,
+                sub_margin_v=sub_margin_px,
                 cancel_check=cancel_checker,
                 proc_callback=set_proc,
                 status_callback=update_progress,
                 audio_path=audio if use_audio else None,
-                sub_pos_y=sub_y,
+                sub_pos_y=None,
                 noise_removal=use_noise,
                 noise_intensity=noise_int,
                 video_volume=getattr(self, "current_video_vol", 1.0),
                 video_speed=getattr(self, "current_video_speed", 1.0),
-                caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
+                caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False,
+                **self._get_top_title_kwargs(is_long=(self.active_mode == "videos"))
             )
 
             preview_path = preview_file
@@ -5320,7 +6052,6 @@ class StudioClipperApp(ctk.CTk):
             font_nm = self._get_selected_font_name()
             font_sz = self._get_selected_font_size()
             cap_border = self._get_selected_caption_border()
-            sub_y = getattr(self, "sub_pos_y", 0.15)
 
             total = len(entries)
             thumb_dir = out_dir / "thumbnails"
@@ -5350,7 +6081,13 @@ class StudioClipperApp(ctk.CTk):
                     continue
 
                 dur = entry["duration"]
-                is_long = dur > 180.0
+                clip_type = entry.get("clip_type")
+                if clip_type == "long":
+                    is_long = True
+                elif clip_type == "short":
+                    is_long = False
+                else:
+                    is_long = dur > 180.0
 
                 if is_long:
                     chosen_crop = videos_crop_filter
@@ -5403,16 +6140,17 @@ class StudioClipperApp(ctk.CTk):
                     fade_opacity=clip_fade_o,
                     fade_intensity=clip_fade_i,
                     fade_pos_y=clip_fade_y,
-                    sub_margin_v=None,
+                    sub_margin_v=self._get_sub_margin_v(is_long=is_long),
                     cancel_check=check_cancel,
                     proc_callback=set_proc,
                     audio_path=audio if use_audio else None,
-                    sub_pos_y=sub_y,
+                    sub_pos_y=None,
                     noise_removal=use_noise,
                     noise_intensity=noise_int,
                     video_volume=getattr(self, "current_video_vol", 1.0),
                     video_speed=getattr(self, "current_video_speed", 1.0),
-                    caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False
+                    caption_overflow=bool(self.caption_overflow_var.get()) if hasattr(self, "caption_overflow_var") else False,
+                    **self._get_top_title_kwargs(override_text=entry.get("top_text"), is_long=is_long, require_explicit=True)
                 )
 
                 if self.is_cancelled:

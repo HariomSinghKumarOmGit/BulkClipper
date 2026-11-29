@@ -48,4 +48,5 @@ assets/bottom_fade_*x*.png
 # Authentication & Cookies (sensitive tokens)
 cookies.txt
 *cookies*.txt
+.yt_chrome_profile/
 

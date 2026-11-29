@@ -410,7 +410,8 @@ def build_ass_style(
     primary_color: Optional[str] = None,
     highlight_color: Optional[str] = None,
     spacing: Optional[int] = None,
-    overflow: bool = False
+    overflow: bool = False,
+    alignment: int = 2
 ) -> str:
     """Builds an ASS force_style string based on caption style preset and custom border/font."""
     chosen_style = None
@@ -474,7 +475,7 @@ def build_ass_style(
         f"BorderStyle={border_style}",
         f"Outline={outline}",
         f"Shadow={shadow}",
-        "Alignment=2",
+        f"Alignment={alignment}",
         f"MarginV={margin_v}",
         f"WrapStyle={wrap_style}"
     ]
@@ -847,7 +848,16 @@ def run_pipeline(
     caption_weight: Optional[str] = None,
     caption_highlight: Optional[str] = None,
     caption_spacing: Optional[int] = None,
-    caption_overflow: bool = False
+    caption_overflow: bool = False,
+    top_title_text: Optional[str] = None,
+    top_title_style: Optional[str] = None,
+    top_title_font: str = "Kohinoor Devanagari",
+    top_title_size: int = 24,
+    top_title_border: Optional[str] = None,
+    top_title_pos_y: float = 0.06,
+    top_title_overflow: bool = False,
+    top_title_align: str = "center",
+    top_title_box_width: float = 0.90
 ) -> None:
     """Runs the FFmpeg pipeline with optional duration / start for preview or full render."""
     check_dependencies()
@@ -887,6 +897,7 @@ def run_pipeline(
 
     # 1. Inputs & Filters Setup
     temp_shifted_srt = None
+    temp_top_srt = None
     burn_file = None
     if has_srt:
         temp_shifted_srt = str(Path(output_path).parent / f".tmp_sub_{uuid.uuid4().hex[:12]}.srt")
@@ -966,6 +977,75 @@ def run_pipeline(
             sub_filter = f"subtitles='{escaped_sub}':force_style='{style}'"
         filter_complex_parts.append(f"[{v_curr}]{sub_filter}[v_sub]")
         v_curr = "v_sub"
+
+    if top_title_text and str(top_title_text).strip():
+        clean_top_text = str(top_title_text).strip().replace("\n", "\\N")
+        out_w, out_h = extract_filter_output_dims(crop_filter, v_info["width"], v_info["height"])
+        play_res_y = 288
+        play_res_x = max(64, int(round(play_res_y * (out_w / max(1, out_h)))))
+
+        # Bottom-anchored ASS alignment (1=Bottom-Left, 2=Bottom-Center, 3=Bottom-Right)
+        # so the bottom edge stays fixed at top_title_pos_y and wrapped lines grow upward.
+        align_l = (top_title_align or "center").strip().lower()
+        ass_align = 1 if align_l == "left" else (3 if align_l == "right" else 2)
+
+        clamped_bw = max(0.35, min(1.0, float(top_title_box_width or 0.90)))
+        side_margin = max(2, int(round(play_res_x * (1.0 - clamped_bw) / 2.0)))
+
+        clamped_top_y = max(0.02, min(0.92, float(top_title_pos_y)))
+        top_margin_v = max(4, min(play_res_y - 4, int(round(play_res_y * (1.0 - clamped_top_y)))))
+
+        top_style_str = build_ass_style(
+            style_name=top_title_style or "✨ Soothe White Light (Soft Clean Glow)",
+            font_name=top_title_font or "Kohinoor Devanagari",
+            font_size=int(top_title_size or 24),
+            margin_v=top_margin_v,
+            caption_border=top_title_border,
+            overflow=top_title_overflow,
+            alignment=ass_align
+        )
+        style_kv = dict(item.split("=", 1) for item in top_style_str.split(",") if "=" in item)
+
+        ass_content = "\n".join([
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            f"PlayResX: {play_res_x}",
+            f"PlayResY: {play_res_y}",
+            f"WrapStyle: {style_kv.get('WrapStyle', '0')}",
+            "ScaledBorderAndShadow: yes",
+            "",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+            (
+                f"Style: TopTitle,{style_kv.get('FontName', 'Kohinoor Devanagari')},{style_kv.get('FontSize', '24')},"
+                f"{style_kv.get('PrimaryColour', '&H00FFFFFF')},{style_kv.get('SecondaryColour', '&H0000FFFF')},"
+                f"{style_kv.get('OutlineColour', '&H00000000')},{style_kv.get('BackColour', '&H00000000')},"
+                f"{style_kv.get('Bold', '1')},0,0,0,100,100,{style_kv.get('Spacing', '0')},0,"
+                f"{style_kv.get('BorderStyle', '1')},{style_kv.get('Outline', '2.0')},{style_kv.get('Shadow', '1.0')},"
+                f"{ass_align},{side_margin},{side_margin},{top_margin_v},1"
+            ),
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            f"Dialogue: 0,0:00:00.00,9:59:59.00,TopTitle,,0,0,0,,{clean_top_text}",
+            ""
+        ])
+
+        temp_top_srt = str(Path(output_path).parent / f".tmp_top_{uuid.uuid4().hex[:12]}.ass")
+        with open(temp_top_srt, "w", encoding="utf-8") as tf:
+            tf.write(ass_content)
+        if "'" in temp_top_srt or '"' in temp_top_srt:
+            safe_top = str(Path(output_path).parent / f".tmp_top_{uuid.uuid4().hex[:12]}.ass")
+            shutil.copy2(temp_top_srt, safe_top)
+            try:
+                os.remove(temp_top_srt)
+            except Exception:
+                pass
+            temp_top_srt = safe_top
+
+        escaped_top = escape_ffmpeg_path(temp_top_srt)
+        filter_complex_parts.append(f"[{v_curr}]ass='{escaped_top}'[v_top]")
+        v_curr = "v_top"
 
     if has_speed_change:
         filter_complex_parts.append(f"[{v_curr}]setpts=PTS/{video_speed:.6f}[v_spd]")
@@ -1175,6 +1255,11 @@ def run_pipeline(
                 os.remove(temp_shifted_srt)
             except Exception:
                 pass
+        if temp_top_srt and os.path.exists(temp_top_srt):
+            try:
+                os.remove(temp_top_srt)
+            except Exception:
+                pass
         if cancel_check and cancel_check() and os.path.exists(output_path):
             try:
                 os.remove(output_path)
@@ -1295,7 +1380,16 @@ def generate_3segment_preview(
     caption_weight: Optional[str] = None,
     caption_highlight: Optional[str] = None,
     caption_spacing: Optional[int] = None,
-    caption_overflow: bool = False
+    caption_overflow: bool = False,
+    top_title_text: Optional[str] = None,
+    top_title_style: Optional[str] = None,
+    top_title_font: str = "Kohinoor Devanagari",
+    top_title_size: int = 24,
+    top_title_border: Optional[str] = None,
+    top_title_pos_y: float = 0.06,
+    top_title_overflow: bool = False,
+    top_title_align: str = "center",
+    top_title_box_width: float = 0.90
 ) -> str:
     """
     Generates a 3-segment combined test preview video:
@@ -1377,7 +1471,16 @@ def generate_3segment_preview(
                 caption_weight=caption_weight,
                 caption_highlight=caption_highlight,
                 caption_spacing=caption_spacing,
-                caption_overflow=caption_overflow
+                caption_overflow=caption_overflow,
+                top_title_text=top_title_text,
+                top_title_style=top_title_style,
+                top_title_font=top_title_font,
+                top_title_size=top_title_size,
+                top_title_border=top_title_border,
+                top_title_pos_y=top_title_pos_y,
+                top_title_overflow=top_title_overflow,
+                top_title_align=top_title_align,
+                top_title_box_width=top_title_box_width
             )
 
         if cancel_check and cancel_check():

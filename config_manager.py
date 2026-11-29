@@ -58,6 +58,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "video_volume": 1.0,
         "video_speed": 1.0
     },
+    "top_title": {
+        "enabled": True,
+        "text": "",
+        "style": "✨ Soothe White Light (Soft Clean Glow)",
+        "font": "Kohinoor Devanagari",
+        "size": "24pt (Medium+)",
+        "border": "Bold Border (Thick 3.2px)",
+        "position": "🔝 Top Padding (6%)",
+        "pos_y": 0.06,
+        "overflow": False,
+        "align": "center",
+        "box_width": 0.90
+    },
     "subtitles": {
         "enabled": True,
         "path": "",
@@ -67,6 +80,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "border": "Auto (Preset Default)",
         "position": "Caption: On Video Fade (Above Padding)",
         "pos_y": 0.15,
+        "pos_y_shorts_px": 43,
+        "pos_y_video_px": 25,
         "overflow": False
     },
     "music": {

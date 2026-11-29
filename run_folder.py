@@ -109,7 +109,8 @@ def run_folder_system(
     font_size = int(''.join(c for c in font_size_str if c.isdigit()) or 22)
     caption_border = sub_cfg.get("border", "Auto (Preset Default)")
     caption_pos = sub_cfg.get("position", "Caption: On Video Fade (Above Padding)")
-    sub_pos_y = float(sub_cfg.get("pos_y", 0.06 if "Inside Black" in caption_pos else 0.15))
+    sub_pos_shorts_px = int(sub_cfg.get("pos_y_shorts_px", 43))
+    sub_pos_video_px = int(sub_cfg.get("pos_y_video_px", 25))
     caption_overflow = bool(sub_cfg.get("overflow", False))
 
     shorts_ratio = ratio or s_cfg["ratio_val"]
@@ -205,13 +206,34 @@ def run_folder_system(
     start_total_time = time.time()
     total = len(entries)
 
+    top_cfg = cfg.get("top_title", {})
+    top_enabled = bool(top_cfg.get("enabled", True))
+    top_default_text = top_cfg.get("text", "")
+    top_style = top_cfg.get("style", "✨ Soothe White Light (Soft Clean Glow)")
+    top_font = top_cfg.get("font", "Kohinoor Devanagari")
+    top_size_str = top_cfg.get("size", "24pt (Medium+)")
+    top_digits = ''.join(c for c in top_size_str if c.isdigit())
+    top_size = int(top_digits) if top_digits else 24
+    top_border = top_cfg.get("border", "Bold Border (Thick 3.2px)")
+    top_pos_y = float(top_cfg.get("pos_y", 0.06))
+    top_overflow = bool(top_cfg.get("overflow", False))
+    top_align = str(top_cfg.get("align", "center"))
+    top_box_width = float(top_cfg.get("box_width", 0.90))
+
     for i, entry in enumerate(entries, 1):
         clean_t = entry["clean_title"]
         out_vid = out_dir / f"{clean_t}.mp4"
         out_thumb = out_dir / f"{clean_t}.png"
 
         dur = entry["duration"]
-        is_long = dur > 180.0
+        clip_type = entry.get("clip_type")
+        if clip_type == "long":
+            is_long = True
+        elif clip_type == "short":
+            is_long = False
+        else:
+            is_long = dur > 180.0
+        entry_top_text = None if (is_long or not top_enabled) else (entry.get("top_text") or None)
         chosen_crop = videos_crop_filter if is_long else shorts_crop_filter
         crop_tag = f"{v_cfg['ratio_val']} Video" if is_long else f"{shorts_ratio} Shorts"
         clip_vol = universal_vol
@@ -220,7 +242,7 @@ def run_folder_system(
         clip_fade_o = v_fade_o if is_long else s_fade_o
         clip_fade_i = v_fade_i if is_long else s_fade_i
         clip_fade_y = v_fade_y if is_long else s_fade_y
-        clip_sub_margin = 35 if "Inside Black" in caption_pos else None
+        clip_sub_margin = sub_pos_video_px if is_long else sub_pos_shorts_px
 
         print(f"[{i:02d}/{total:02d}] ⚡ Clipping [{crop_tag}]: {entry['title']} ({dur:.1f}s)...")
 
@@ -247,8 +269,17 @@ def run_folder_system(
             fade_intensity=clip_fade_i,
             fade_pos_y=clip_fade_y,
             sub_margin_v=clip_sub_margin,
-            sub_pos_y=sub_pos_y,
-            caption_overflow=caption_overflow
+            sub_pos_y=None,
+            caption_overflow=caption_overflow,
+            top_title_text=entry_top_text,
+            top_title_style=top_style,
+            top_title_font=top_font,
+            top_title_size=top_size,
+            top_title_border=top_border,
+            top_title_pos_y=top_pos_y,
+            top_title_overflow=top_overflow,
+            top_title_align=top_align,
+            top_title_box_width=top_box_width,
         )
 
         extract_thumbnail(str(out_vid), str(out_thumb), offset_sec=min(5.0, max(0.5, dur / 2.0)))

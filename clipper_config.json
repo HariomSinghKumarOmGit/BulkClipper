@@ -1,24 +1,24 @@
 {
-  "active_mode": "queue",
+  "active_mode": "shorts",
   "shorts_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/🔴PLAYING GTA 6 EARLY ACCESS GAMEPLAY GET IN HERE!.mp4",
+    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/They Keep Winning.mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "9:16",
     "scale": 0.8,
     "pos_x": 0.48,
-    "pos_y": 0.23,
-    "pad_top": 0.0,
-    "pad_bottom": 7.5,
+    "pos_y": 0.74,
+    "pad_top": 5.0,
+    "pad_bottom": 6.0,
     "pad_mode": "letterbox",
     "bottom_fade": true,
-    "fade_height": 0.37,
+    "fade_height": 0.2,
     "fade_opacity": 1.0,
-    "fade_intensity": 1.35,
-    "fade_pos_y": 0.03,
-    "vol": 0.10999999999999999
+    "fade_intensity": 1.25,
+    "fade_pos_y": 0.16,
+    "vol": 0.15
   },
   "videos_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/🔴PLAYING GTA 6 EARLY ACCESS GAMEPLAY GET IN HERE!.mp4",
+    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/They Keep Winning.mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "16:9",
     "scale": 1.0,
@@ -32,13 +32,26 @@
     "fade_opacity": 0.92,
     "fade_intensity": 1.3,
     "fade_pos_y": 0.0,
-    "vol": 0.10999999999999999
+    "vol": 0.15
   },
   "audio": {
     "enabled": true,
     "path": "",
-    "video_volume": 1.65,
-    "video_speed": 1.25
+    "video_volume": 1.25,
+    "video_speed": 1.2
+  },
+  "top_title": {
+    "enabled": true,
+    "text": "",
+    "style": "⚪ Classic Crisp White (Bold Black Border)",
+    "font": "Helvetica Neue",
+    "size": "16pt (Small)",
+    "border": "No Border (Clean Text)",
+    "position": "✨ Upper Video Edge (14%)",
+    "pos_y": 0.14,
+    "overflow": false,
+    "align": "center",
+    "box_width": 0.9
   },
   "subtitles": {
     "enabled": true,
@@ -49,30 +62,33 @@
     "border": "No Border (Clean Text)",
     "position": "⚙️ Custom Position",
     "pos_y": 0.05,
+    "pos_y_shorts_px": 43,
+    "pos_y_video_px": 25,
     "overflow": true
   },
   "music": {
     "enabled": true,
-    "path": "/Users/hariomsingh/Downloads/6hr+bgcalmstudy.mp3",
-    "volume": 0.10999999999999999
+    "path": "/Users/hariomsingh/Downloads/2H Meditation Music  Creative Commons Background Music_MP3.mp3",
+    "volume": 0.15
   },
   "skip_existing": false,
   "collapsed_sections": {
     "sec1": false,
-    "sec2": true,
-    "sec3": true,
+    "sec2": false,
+    "sec3": false,
     "sec3_style": true,
     "audio_pair": true,
     "sec2_scale": true,
     "sec2_pos_x": true,
-    "sec2_pos_y": true,
+    "sec2_pos_y": false,
     "sec2_pad": false,
-    "sec3_flow": true,
+    "sec3_flow": false,
     "yt_music": true,
-    "sec5": false
+    "sec5": false,
+    "sec_top_style": false
   },
   "youtube_config": {
-    "enabled": false,
+    "enabled": true,
     "auto_captions": true,
     "noise_removal": true,
     "noise_intensity": "Low",
