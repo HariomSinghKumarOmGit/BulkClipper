@@ -22,6 +22,35 @@ python3 studio_app.py
 
 ---
 
+## 📖 How to Use This Clipper (Step-by-Step)
+
+### Workflow 1: Clip from YouTube (Single Video or Multi-Video Queue)
+1. **Sign in to YouTube (if prompted or for reliable downloads):**
+   - Click **`🔑 Login to YouTube`** in the YouTube section, sign in with your Google account in the dedicated browser window, and let it save `cookies.txt` automatically.
+2. **Add YouTube URL(s) & Timestamps:**
+   - Paste one or more YouTube links in the **YouTube Queue** (or single YouTube downloader).
+   - Enter your timestamp ranges (e.g. `01:10 - 02:05 Clip Title | TOP: Hook text here`).
+   - Optional: append category emojis (`🧘`, `🛡️`, `💡`) to organize clips or `| TOP: ...` to override the Top Title per Short.
+3. **Adjust Framing, Titles & Captions:**
+   - Use the live preview on the right to pan/zoom and check how Shorts (`9:16`) and Long Videos (`16:9`) look.
+   - Toggle **Top Title Overlay** (`2B`) and **Subtitles** (`3`) as needed (auto-generated via Whisper if no `.srt` is provided).
+4. **Run the Queue:**
+   - Start the queue — the app downloads each video, extracts/generates subtitles, crops, burns titles & captions, mixes background music, and saves all finished clips automatically.
+
+### Workflow 2: 1-Click Folder Auto-Run (Local Files)
+1. Put your source video (`.mp4` / `.mov` / `.mkv`), optional subtitles (`.srt` / `.ass` / `.lrc` / `.vtt`), and timestamps `.txt` file inside one folder.
+2. Either double-click **`1_CLICK_RUN_FOLDER.command`** or click **`📂 Choose Folder & Auto-Run Everything`** inside the app.
+3. Select the folder — all segments are auto-detected, clipped, and exported in one pass.
+
+### Workflow 3: Manual Single-Video Editing & Live Preview
+1. **Load Media:** Choose your local video, subtitle file, and optional background music (`.mp3` / `.wav`).
+2. **Frame & Crop:** Select an aspect ratio (`9:16`, `1:1`, `4:5`, or `16:9`), drag directly on the live preview to pan, scroll to zoom, and set top/bottom letterbox padding + bottom black fade.
+3. **Style Overlays:** Configure **Top Title Overlay** (hook text, font, border, box width, Y position) and **Subtitles** (color, size, separate Shorts/Video vertical margins).
+4. **Preview First:** Click **`🎬 1-Min Single Preview`** or **`🎞️ 3-Segment Test Preview`** to verify the exact output in QuickTime Player.
+5. **Export:** Click **`⚡ Run Whole Video in Background`** (or **`📋 Copy Command`** to run `process_full.py` in Terminal).
+
+---
+
 ## 🎨 What You Can Do in the App
 
 1. **⚡ 1-Click Folder Auto-Run:**
