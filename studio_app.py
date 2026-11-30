@@ -327,12 +327,15 @@ class StudioClipperApp(ctk.CTk):
             fg_color="#182030",
             border_width=1,
             border_color="#334155",
-            corner_radius=18
+            corner_radius=14
         )
         mode_card.pack(fill="x", pady=(0, 14), padx=2)
 
-        pill_box = ctk.CTkFrame(mode_card, fg_color="#0f172a", corner_radius=16)
-        pill_box.pack(side="left", padx=(6, 4), pady=4)
+        top_row = ctk.CTkFrame(mode_card, fg_color="transparent")
+        top_row.pack(fill="x", padx=6, pady=(6, 4))
+
+        pill_box = ctk.CTkFrame(top_row, fg_color="#0f172a", corner_radius=16)
+        pill_box.pack(side="left")
 
         self.btn_mode_shorts = ctk.CTkButton(
             pill_box,
@@ -376,11 +379,30 @@ class StudioClipperApp(ctk.CTk):
         )
         self.btn_mode_queue.pack(side="left", padx=2, pady=2)
 
+        # Full Clipper Refresh / Restart Button (top-right, always visible)
+        self.btn_restart_app = ctk.CTkButton(
+            top_row,
+            text="🔄 Restart",
+            width=88,
+            height=30,
+            corner_radius=15,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#334155",
+            text_color="#e2e8f0",
+            hover_color="#475569",
+            border_width=1,
+            border_color="#475569",
+            command=self._restart_clipper
+        )
+        self.btn_restart_app.pack(side="right")
+
+        action_row = ctk.CTkFrame(mode_card, fg_color="transparent")
+        action_row.pack(fill="x", padx=6, pady=(0, 6))
+
         # 1-Click Folder Button
         self.btn_1click_folder = ctk.CTkButton(
-            mode_card,
-            text="⚡ 1-Click",
-            width=76,
+            action_row,
+            text="⚡ 1-Click Folder",
             height=30,
             corner_radius=15,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -389,14 +411,14 @@ class StudioClipperApp(ctk.CTk):
             hover_color="#1d4ed8",
             command=self._choose_folder_and_run
         )
-        self.btn_1click_folder.pack(side="left", padx=(4, 4), pady=4)
+        self.btn_1click_folder.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.btn_auto_badge = self.btn_1click_folder
 
         # YouTube ON/OFF Toggle Button (OFF by default, prominent red border)
         self.btn_youtube_toggle = ctk.CTkButton(
-            mode_card,
+            action_row,
             text="▶ YouTube ON" if self.yt_enabled else "▶ YouTube OFF",
-            width=106,
+            width=140,
             height=30,
             corner_radius=15,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -407,7 +429,7 @@ class StudioClipperApp(ctk.CTk):
             border_color="#ef4444" if self.yt_enabled else "#dc2626",
             command=self._toggle_youtube_mode
         )
-        self.btn_youtube_toggle.pack(side="left", padx=(4, 6), pady=4)
+        self.btn_youtube_toggle.pack(side="right")
 
         # Standard Clipper Container (Holds Sections 1 to 5 for Shorts & Videos)
         self.clipper_container = ctk.CTkFrame(self.left_frame, fg_color="transparent")
@@ -5930,6 +5952,56 @@ class StudioClipperApp(ctk.CTk):
         out_dir = BASE_DIR / "approved_clips"
         out_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run(["open", str(out_dir)], check=False)
+
+    def _restart_clipper(self):
+        """Saves state, stops any active tasks, and restarts the entire clipper application."""
+        queue_running = hasattr(self, "queue_panel") and getattr(self.queue_panel, "is_running", False)
+        if self.is_rendering or queue_running:
+            ok = messagebox.askyesno(
+                "Restart Clipper",
+                "A render or queue is currently running.\n\nStop active tasks and restart the clipper?",
+            )
+            if not ok:
+                return
+
+        try:
+            self._save_persistent_config()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "queue_panel"):
+                self.queue_panel._save_state()
+        except Exception:
+            pass
+
+        self.is_cancelled = True
+        self.is_rendering = False
+        if hasattr(self, "queue_panel"):
+            try:
+                self.queue_panel.stop_queue()
+            except Exception:
+                pass
+
+        if self.current_proc:
+            try:
+                self.current_proc.kill()
+            except Exception:
+                pass
+            self.current_proc = None
+
+        try:
+            subprocess.run(["pkill", "-9", "-f", "ffmpeg.*approved_clips"], check=False)
+            subprocess.run(["pkill", "-9", "-f", "ffmpeg.*CONCENTRATION"], check=False)
+            subprocess.run(["pkill", "-9", "-f", "ffmpeg.*h264_videotoolbox"], check=False)
+        except Exception:
+            pass
+
+        script_path = str(Path(__file__).resolve())
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
 
     def _master_kill_process(self):
         """Immediately stops the running batch or video render, kills FFmpeg, and resets UI."""

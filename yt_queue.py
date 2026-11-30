@@ -159,7 +159,8 @@ class QueueItemCard(ctk.CTkFrame):
     """Single Queue Item Card (Q1, Q2, ...) with YouTube URL + Timestamps box."""
 
     def __init__(self, parent, index: int, url: str = "", timestamps: str = "",
-                 on_change=None, on_remove=None):
+                 on_change=None, on_remove=None, on_pause_toggle=None,
+                 on_refresh=None, scroll_target=None):
         super().__init__(
             parent,
             fg_color="#161b28",
@@ -170,7 +171,13 @@ class QueueItemCard(ctk.CTkFrame):
         self.index = index
         self.on_change = on_change
         self.on_remove = on_remove
+        self.on_pause_toggle = on_pause_toggle
+        self.on_refresh = on_refresh
+        self.scroll_target = scroll_target
         self.status_state = "pending"
+        self.is_paused: bool = False
+        self.refresh_requested: bool = False
+        self.is_completed: bool = False
 
         # Header row
         hdr = ctk.CTkFrame(self, fg_color="transparent")
@@ -181,7 +188,7 @@ class QueueItemCard(ctk.CTkFrame):
             text=f"Q{index + 1}",
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color="#e2e8f0",
-            width=34,
+            width=30,
             anchor="w",
         )
         self.lbl_title.pack(side="left")
@@ -197,7 +204,7 @@ class QueueItemCard(ctk.CTkFrame):
         self.btn_remove = ctk.CTkButton(
             hdr,
             text="🗑️",
-            width=30,
+            width=28,
             height=24,
             font=ctk.CTkFont(size=11),
             fg_color="#374151",
@@ -206,29 +213,53 @@ class QueueItemCard(ctk.CTkFrame):
         )
         self.btn_remove.pack(side="right")
 
+        self.btn_refresh = ctk.CTkButton(
+            hdr,
+            text="🔄",
+            width=28,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            fg_color="#1d4ed8",
+            hover_color="#1e40af",
+            command=self._handle_refresh,
+        )
+        self.btn_refresh.pack(side="right", padx=(0, 4))
+
+        self.btn_pause = ctk.CTkButton(
+            hdr,
+            text="⏸",
+            width=28,
+            height=24,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#b45309",
+            hover_color="#d97706",
+            command=self._toggle_pause,
+        )
+        self.btn_pause.pack(side="right", padx=(0, 4))
+
         self.btn_fix_hours = ctk.CTkButton(
             hdr,
             text="🪄 Fix Hours",
-            width=82,
+            width=76,
             height=24,
             font=ctk.CTkFont(size=11),
             fg_color="#059669",
             hover_color="#047857",
             command=self._fix_hours,
         )
-        self.btn_fix_hours.pack(side="right", padx=(0, 6))
+        self.btn_fix_hours.pack(side="right", padx=(0, 4))
 
         self.btn_paste_url = ctk.CTkButton(
             hdr,
             text="📋 Paste URL",
-            width=82,
+            width=76,
             height=24,
             font=ctk.CTkFont(size=11),
             fg_color="#334155",
             hover_color="#475569",
             command=self._paste_url,
         )
-        self.btn_paste_url.pack(side="right", padx=(0, 6))
+        self.btn_paste_url.pack(side="right", padx=(0, 4))
 
         # URL Entry
         self.url_entry = ctk.CTkEntry(
@@ -246,12 +277,13 @@ class QueueItemCard(ctk.CTkFrame):
         ts_hdr = ctk.CTkFrame(self, fg_color="transparent")
         ts_hdr.pack(fill="x", padx=10, pady=(0, 2))
 
-        ctk.CTkLabel(
+        lbl_ts_title = ctk.CTkLabel(
             ts_hdr,
             text="Timestamps & Titles (Required):",
             font=ctk.CTkFont(size=11),
             text_color="#94a3b8",
-        ).pack(side="left")
+        )
+        lbl_ts_title.pack(side="left")
 
         self.lbl_clip_count = ctk.CTkLabel(
             ts_hdr,
@@ -266,6 +298,30 @@ class QueueItemCard(ctk.CTkFrame):
         if timestamps:
             self.ts_textbox.insert("1.0", timestamps)
         self.ts_textbox.bind("<KeyRelease>", lambda _e: self._notify_change())
+
+        # Only scroll ts_textbox when it is explicitly clicked/focused; otherwise scroll main queue
+        def _on_ts_mousewheel(event):
+            try:
+                is_focused = (self.ts_textbox._textbox.focus_get() == self.ts_textbox._textbox)
+            except Exception:
+                is_focused = False
+            if not is_focused:
+                if self.scroll_target is not None:
+                    self.scroll_target._mouse_wheel_all(event)
+                return "break"
+            return None
+
+        self.ts_textbox._textbox.bind("<MouseWheel>", _on_ts_mousewheel)
+
+        # Clicking anywhere outside ts_textbox unfocuses it so main queue scroll takes over
+        def _unfocus_ts(_event):
+            if self.scroll_target is not None:
+                self.scroll_target.focus_set()
+            else:
+                self.focus_set()
+
+        for w in (self, hdr, self.lbl_title, self.lbl_status, ts_hdr, lbl_ts_title, self.lbl_clip_count):
+            w.bind("<Button-1>", _unfocus_ts)
 
         self.refresh_validation_badge()
 
@@ -313,6 +369,30 @@ class QueueItemCard(ctk.CTkFrame):
         self.btn_remove.configure(state=state)
         self.btn_fix_hours.configure(state=state)
         self.btn_paste_url.configure(state=state)
+        # Keep individual pause/resume and refresh controls always active
+        self.btn_pause.configure(state="normal")
+        self.btn_refresh.configure(state="normal")
+
+    def set_paused(self, paused: bool):
+        self.is_paused = paused
+        if paused:
+            self.btn_pause.configure(text="▶", fg_color="#059669", hover_color="#047857")
+        else:
+            self.btn_pause.configure(text="⏸", fg_color="#b45309", hover_color="#d97706")
+
+    def _toggle_pause(self):
+        self.set_paused(not self.is_paused)
+        if self.on_pause_toggle:
+            self.on_pause_toggle(self)
+
+    def _handle_refresh(self):
+        if self.on_refresh:
+            self.on_refresh(self)
+        else:
+            self.set_paused(False)
+            self.refresh_requested = False
+            self.is_completed = False
+            self.refresh_validation_badge()
 
     def _paste_url(self):
         try:
@@ -353,6 +433,8 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.is_running: bool = False
         self.is_cancelled: bool = False
         self.active_downloader: Optional[YouTubeDownloader] = None
+        self.current_card: Optional[QueueItemCard] = None
+        self._dynamic_jobs: Optional[deque] = None
 
         state = load_queue_state()
         self.subfolder_var = ctk.BooleanVar(value=state.get("subfolder_per_video", False))
@@ -492,6 +574,26 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color="#0f131d", corner_radius=8)
         self.scroll_frame.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
+        def _queue_check_scroll(widget):
+            if widget == self.scroll_frame._parent_canvas:
+                return True
+            if widget == self.scroll_frame._scrollbar or getattr(widget, "master", None) == self.scroll_frame._scrollbar:
+                return False
+            curr = widget
+            while curr is not None:
+                if isinstance(curr, ctk.CTkTextbox):
+                    try:
+                        return self.focus_get() != curr._textbox
+                    except Exception:
+                        return True
+                if isinstance(curr, ctk.CTkScrollableFrame):
+                    return curr._parent_canvas == self.scroll_frame._parent_canvas
+                curr = curr.master
+            return False
+
+        self.scroll_frame._check_if_valid_scroll = _queue_check_scroll
+        self.scroll_frame._parent_canvas.bind("<Button-1>", lambda _e: self.scroll_frame.focus_set())
+
         for it in initial_items:
             self.add_card(it.get("url", ""), it.get("timestamps", ""), save=False)
         if not self.cards:
@@ -505,11 +607,67 @@ class YouTubeQueuePanel(ctk.CTkFrame):
             timestamps=timestamps,
             on_change=self._save_state,
             on_remove=self.remove_card,
+            on_pause_toggle=self._on_card_pause_toggle,
+            on_refresh=self._on_card_refresh,
+            scroll_target=self.scroll_frame,
         )
         card.pack(fill="x", padx=6, pady=6)
         self.cards.append(card)
         if save:
             self._save_state()
+
+    def _on_card_pause_toggle(self, card: QueueItemCard):
+        if card.is_paused:
+            if self.is_running and self.current_card is card:
+                if self.active_downloader:
+                    try:
+                        self.active_downloader.cancel()
+                    except Exception:
+                        pass
+                card.set_status("⏸️ Pausing...", "#f59e0b", "#b45309")
+            else:
+                card.set_status("⏸️ Paused", "#f59e0b", "#b45309")
+        else:
+            if not self.is_running:
+                card.refresh_validation_badge()
+            else:
+                card.set_status("⏳ Resumed — Waiting in queue", "#38bdf8", "#0284c7")
+
+    def _on_card_refresh(self, card: QueueItemCard):
+        card.set_paused(False)
+        card.is_completed = False
+        if self.is_running:
+            if self.current_card is card:
+                card.refresh_requested = True
+                if self.active_downloader:
+                    try:
+                        self.active_downloader.cancel()
+                    except Exception:
+                        pass
+                if getattr(self.app, "current_proc", None):
+                    try:
+                        self.app.current_proc.kill()
+                    except Exception:
+                        pass
+                card.set_status("🔄 Restarting...", "#38bdf8", "#0284c7")
+            else:
+                url = card.get_url()
+                entries = card.get_entries()
+                if (url.startswith("http://") or url.startswith("https://")) and entries:
+                    if self._dynamic_jobs is not None and not any(j["card"] is card for j in self._dynamic_jobs):
+                        self._dynamic_jobs.append({
+                            "card": card,
+                            "url": url,
+                            "entries": entries,
+                            "requeued": False,
+                        })
+                    card.set_status("🔄 Re-queued", "#38bdf8", "#0284c7")
+                else:
+                    card.refresh_validation_badge()
+        else:
+            card.refresh_requested = False
+            card.set_locked(False)
+            card.refresh_validation_badge()
 
     def remove_card(self, card: QueueItemCard):
         if self.is_running:
@@ -725,15 +883,45 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         s_cfg = self.app.shorts_config
         v_cfg = self.app.videos_config
 
+        self._dynamic_jobs = jobs
+        paused_jobs: List[Dict[str, Any]] = []
+        waiting_banner_shown = False
+
         try:
-            while jobs:
-                if self.is_cancelled or self.app.is_cancelled:
+            while not (self.is_cancelled or self.app.is_cancelled):
+                # Move any resumed jobs back into active deque
+                if paused_jobs:
+                    still_paused = []
+                    for pj in paused_jobs:
+                        if not pj["card"].is_paused:
+                            jobs.appendleft(pj)
+                        else:
+                            still_paused.append(pj)
+                    paused_jobs = still_paused
+
+                if not jobs:
+                    if paused_jobs:
+                        if not waiting_banner_shown:
+                            waiting_banner_shown = True
+                            self.after(0, lambda: self._set_global_status(
+                                "⏸️ Waiting on paused queue item(s)... Click ▶ to resume or 🛑 Stop", "#f59e0b"
+                            ))
+                        time.sleep(0.3)
+                        continue
                     break
 
+                waiting_banner_shown = False
                 job = jobs.popleft()
                 card: QueueItemCard = job["card"]
-                url: str = job["url"]
-                entries = job["entries"]
+                if card.is_paused:
+                    self.after(0, lambda c=card: c.set_status("⏸️ Paused", "#f59e0b", "#b45309"))
+                    paused_jobs.append(job)
+                    continue
+
+                self.current_card = card
+                card.refresh_requested = False
+                url: str = card.get_url()
+                entries = card.get_entries()
                 q_label = f"Q{card.index + 1}"
 
                 # ---------------------------------------------------------
@@ -747,7 +935,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                 attempt = 0
                 moved_to_end = False
 
-                while not (self.is_cancelled or self.app.is_cancelled):
+                while not (self.is_cancelled or self.app.is_cancelled or card.is_paused or card.refresh_requested):
                     attempt += 1
                     dl_error_box = {"msg": ""}
 
@@ -782,7 +970,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                     video_path = downloader.download(url, quality=quality, extract_captions=auto_cap)
                     self.active_downloader = None
 
-                    if self.is_cancelled or self.app.is_cancelled:
+                    if self.is_cancelled or self.app.is_cancelled or card.is_paused or card.refresh_requested:
                         break
 
                     if video_path and os.path.exists(video_path):
@@ -810,7 +998,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
 
                         # Wait 30 seconds before retrying & resuming
                         for sec in range(30, 0, -1):
-                            if self.is_cancelled or self.app.is_cancelled:
+                            if self.is_cancelled or self.app.is_cancelled or card.is_paused or card.refresh_requested:
                                 break
                             self.after(0, lambda c=card, s=sec, att=attempt: c.set_status(
                                 f"⏳ Network lost — retrying in {s}s ({att}/10)",
@@ -829,13 +1017,27 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                 if self.is_cancelled or self.app.is_cancelled:
                     break
 
+                if card.refresh_requested:
+                    card.refresh_requested = False
+                    jobs.appendleft(job)
+                    self.current_card = None
+                    continue
+
+                if card.is_paused:
+                    self.after(0, lambda c=card: c.set_status("⏸️ Paused (Download)", "#f59e0b", "#b45309"))
+                    paused_jobs.append(job)
+                    self.current_card = None
+                    continue
+
                 if moved_to_end:
+                    self.current_card = None
                     continue
 
                 if not video_path or not os.path.exists(video_path):
                     failed_videos += 1
                     short_err = (last_err or "Download failed").splitlines()[0][:55]
                     self.after(0, lambda c=card, se=short_err: c.set_status(f"❌ Failed: {se}", "#ef4444", "#991b1b"))
+                    self.current_card = None
                     continue
 
                 # ---------------------------------------------------------
@@ -899,7 +1101,20 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                 # ---------------------------------------------------------
                 total_clips = len(entries)
                 for idx, entry in enumerate(entries, 1):
-                    if self.is_cancelled or self.app.is_cancelled:
+                    if self.is_cancelled or self.app.is_cancelled or card.refresh_requested:
+                        break
+
+                    if card.is_paused:
+                        self.after(0, lambda c=card, i=idx, tc=total_clips: c.set_status(
+                            f"⏸️ Paused (at clip {i}/{tc})", "#f59e0b", "#b45309"
+                        ))
+                        self.after(0, lambda ql=q_label, i=idx, tc=total_clips: self._set_global_status(
+                            f"[{ql}] Paused at clip {i}/{tc} — Click ▶ to resume", "#f59e0b"
+                        ))
+                        while card.is_paused and not (self.is_cancelled or self.app.is_cancelled or card.refresh_requested):
+                            time.sleep(0.25)
+
+                    if self.is_cancelled or self.app.is_cancelled or card.refresh_requested:
                         break
 
                     clean_t = entry["clean_title"]
@@ -951,7 +1166,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                     ))
 
                     def check_cancel():
-                        return self.is_cancelled or self.app.is_cancelled
+                        return self.is_cancelled or self.app.is_cancelled or card.refresh_requested
 
                     def set_proc(p):
                         self.app.current_proc = p
@@ -999,6 +1214,12 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                 if self.is_cancelled or self.app.is_cancelled:
                     break
 
+                if card.refresh_requested:
+                    card.refresh_requested = False
+                    jobs.appendleft(job)
+                    self.current_card = None
+                    continue
+
                 # ---------------------------------------------------------
                 # STEP 4: Auto-delete downloaded source video & related files
                 # ---------------------------------------------------------
@@ -1008,12 +1229,16 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                     thumb_path=thumb_path,
                 )
                 completed_videos += 1
+                card.is_completed = True
+                self.current_card = None
                 self.after(0, lambda p=completed_videos / max(1, total_videos): self.queue_progress_bar.set(p))
                 self.after(0, lambda c=card, tc=total_clips, dc=deleted_cnt: c.set_status(
                     f"✅ Done ({tc} clips, {dc} temp file{'s' if dc != 1 else ''} deleted)",
                     "#4ade80", "#166534"
                 ))
 
+            self.current_card = None
+            self._dynamic_jobs = None
             self.app.current_proc = None
             if self.is_cancelled or self.app.is_cancelled:
                 self.after(0, self._on_queue_cancelled)
@@ -1061,6 +1286,8 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.is_running = False
         self.app.is_rendering = False
         self.active_downloader = None
+        self.current_card = None
+        self._dynamic_jobs = None
         self.btn_start_queue.configure(state="normal", text="🚀 Start Queue")
         self.btn_add_item.configure(state="normal")
         self.btn_check_all.configure(state="normal")

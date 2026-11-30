@@ -1,7 +1,7 @@
 {
-  "active_mode": "shorts",
+  "active_mode": "queue",
   "shorts_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/They Keep Winning.mp4",
+    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/Khan Sir Podcast： India vs China, Pakistan, Bihar’s Reality & Geopolitics ｜ FO343 Raj Shamani.mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "9:16",
     "scale": 0.8,
@@ -18,7 +18,7 @@
     "vol": 0.15
   },
   "videos_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/They Keep Winning.mp4",
+    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/Khan Sir Podcast： India vs China, Pakistan, Bihar’s Reality & Geopolitics ｜ FO343 Raj Shamani.mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "16:9",
     "scale": 1.0,
@@ -47,8 +47,8 @@
     "font": "Helvetica Neue",
     "size": "16pt (Small)",
     "border": "No Border (Clean Text)",
-    "position": "✨ Upper Video Edge (14%)",
-    "pos_y": 0.14,
+    "position": "⚙️ Custom Position",
+    "pos_y": 0.17,
     "overflow": false,
     "align": "center",
     "box_width": 0.9
@@ -62,30 +62,31 @@
     "border": "No Border (Clean Text)",
     "position": "⚙️ Custom Position",
     "pos_y": 0.05,
-    "pos_y_shorts_px": 43,
-    "pos_y_video_px": 25,
+    "pos_y_shorts_px": 45,
+    "pos_y_video_px": 15,
     "overflow": true
   },
   "music": {
     "enabled": true,
-    "path": "/Users/hariomsingh/Downloads/2H Meditation Music  Creative Commons Background Music_MP3.mp3",
+    "path": "",
     "volume": 0.15
   },
   "skip_existing": false,
   "collapsed_sections": {
     "sec1": false,
-    "sec2": false,
+    "sec2": true,
     "sec3": false,
     "sec3_style": true,
     "audio_pair": true,
     "sec2_scale": true,
     "sec2_pos_x": true,
-    "sec2_pos_y": false,
-    "sec2_pad": false,
+    "sec2_pos_y": true,
+    "sec2_pad": true,
     "sec3_flow": false,
     "yt_music": true,
     "sec5": false,
-    "sec_top_style": false
+    "sec_top_style": false,
+    "sec2_fade": true
   },
   "youtube_config": {
     "enabled": true,

@@ -113,6 +113,7 @@ When downloading YouTube videos or running the **YouTube Queue**, YouTube may oc
 - **🏷️ Top Title Overlay (`2B. Top Title Overlay`):** Burn customizable hook titles onto Shorts with style presets, fonts (default `Kohinoor Devanagari`), border/size controls, alignment, box width (bottom-anchored upward wrapping), and per-clip `| TOP:` batch overrides.
 - **💬 Separate Subtitle Vertical Positioning:** Independent pixel vertical margin controls for Shorts (`43px` default) and Long Videos (`25px` default) across live preview, folder batching, and YouTube queue.
 - **📋 Queue & Timestamp Improvements (`sub_utils.py`, `yt_queue.py`, `run_folder.py`):** Added `clip_type` routing (`short` / `long`), `HH:MM:SS` normalization, and trailing category emoji extraction (`🧘`, `🛡️`, `💡`) in timestamp entries.
+- **⏸️🔄 Per-Item Queue Pause/Refresh & App Restart (`yt_queue.py`, `studio_app.py`):** Added per-card **`⏸` Pause/Resume** and **`🔄` Refresh/Re-run** buttons in the YouTube Queue, smarter queue scroll behavior (scrolls the main list unless a timestamps box is focused), and a top-right **`🔄 Restart`** button to save state, stop active tasks, and cleanly relaunch the app.
 
 ---
 
