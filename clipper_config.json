@@ -1,7 +1,7 @@
 {
-  "active_mode": "queue",
+  "active_mode": "videos",
   "shorts_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/Khan Sir Podcast： India vs China, Pakistan, Bihar’s Reality & Geopolitics ｜ FO343 Raj Shamani.mp4",
+    "video_path": "",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "9:16",
     "scale": 0.8,
@@ -18,7 +18,7 @@
     "vol": 0.15
   },
   "videos_config": {
-    "video_path": "/Users/hariomsingh/Desktop/mycliper/downloaded_videos/Khan Sir Podcast： India vs China, Pakistan, Bihar’s Reality & Geopolitics ｜ FO343 Raj Shamani.mp4",
+    "video_path": "",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "16:9",
     "scale": 1.0,
@@ -68,14 +68,14 @@
   },
   "music": {
     "enabled": true,
-    "path": "",
+    "path": "/Users/hariomsingh/Downloads/2H Meditation Music  Creative Commons Background Music_MP3.mp3",
     "volume": 0.15
   },
   "skip_existing": false,
   "collapsed_sections": {
-    "sec1": false,
+    "sec1": true,
     "sec2": true,
-    "sec3": false,
+    "sec3": true,
     "sec3_style": true,
     "audio_pair": true,
     "sec2_scale": true,
@@ -86,10 +86,12 @@
     "yt_music": true,
     "sec5": false,
     "sec_top_style": false,
-    "sec2_fade": true
+    "sec2_fade": true,
+    "sec_top_title": true,
+    "sec4": true
   },
   "youtube_config": {
-    "enabled": true,
+    "enabled": false,
     "auto_captions": true,
     "noise_removal": true,
     "noise_intensity": "Low",
