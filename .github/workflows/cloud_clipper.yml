@@ -1,0 +1,112 @@
+name: Cloud Clipper (Fast Internet)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Optional single YouTube URL (leave blank to run queue_state.json)"
+        required: false
+        type: string
+        default: ""
+      timestamps:
+        description: "Optional timestamps for the single URL (e.g. 0:10-0:45 My Clip)"
+        required: false
+        type: string
+        default: ""
+      force:
+        description: "Re-clip items even if already marked clipped"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  clip-in-cloud:
+    name: Download & Clip on GitHub Internet
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout BulkClipper
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q -r requirements.txt
+
+      - name: Restore YouTube sign-in cookies (auto-login)
+        env:
+          YT_COOKIES_TXT: ${{ secrets.YT_COOKIES_TXT }}
+        run: |
+          if [ -n "$YT_COOKIES_TXT" ]; then
+            printf '%s\n' "$YT_COOKIES_TXT" > cookies.txt
+            chmod 600 cookies.txt
+            echo "Restored cookies.txt from GitHub secret (auto-login ready)."
+          else
+            echo "::warning::YT_COOKIES_TXT secret is not set. Public videos will be attempted without login; YouTube may ask to sign in."
+          fi
+
+      - name: Prepare queue input (optional single URL override)
+        if: ${{ inputs.video_url != '' }}
+        env:
+          INPUT_URL: ${{ inputs.video_url }}
+          INPUT_TS: ${{ inputs.timestamps }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          url = os.environ["INPUT_URL"].strip()
+          ts = os.environ["INPUT_TS"].strip()
+          if not ts:
+              raise SystemExit("timestamps input is required when video_url is provided.")
+          state = {
+              "output_folder": "cloud_output",
+              "items": [
+                  {
+                      "url": url,
+                      "timestamps": ts,
+                      "status": "ready",
+                  }
+              ],
+          }
+          with open("queue_state.json", "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2, ensure_ascii=False)
+          print(f"Prepared single-URL queue for: {url}")
+          PY
+
+      - name: Run headless clipper pipeline
+        env:
+          FORCE_CLIP: ${{ inputs.force }}
+        run: |
+          mkdir -p cloud_output
+          EXTRA_ARGS=""
+          if [ "$FORCE_CLIP" = "true" ]; then
+            EXTRA_ARGS="--force"
+          fi
+          python3 headless_queue.py --output cloud_output $EXTRA_ARGS
+
+      - name: Clean up sensitive cookies file
+        if: always()
+        run: rm -f cookies.txt
+
+      - name: Upload clipped videos artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mycliper-clips
+          path: cloud_output/**
+          if-no-files-found: warn
+          retention-days: 7

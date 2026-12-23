@@ -19,10 +19,11 @@ import subprocess
 from collections import deque
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from config_manager import get_clips_output_dir, load_saved_config, save_saved_config
 from process_full import probe_video, compute_crop_filter, run_pipeline
 from sub_utils import (
     parse_timestamp_entries, auto_fix_timestamp_text,
@@ -34,6 +35,15 @@ from yt_downloader import YouTubeDownloader, DOWNLOADS_DIR, DEFAULT_EXPIRY_DAYS
 
 BASE_DIR = Path(__file__).resolve().parent
 QUEUE_STATE_PATH = BASE_DIR / "queue_state.json"
+CHANNEL_QUEUES_PATH = BASE_DIR.parent / "costome thumbnial" / "yt-studio-bot" / "channel_queues.json"
+
+
+def get_queue_state_path() -> Path:
+    """Return active queue_state.json path (supports MYCLIPER_QUEUE_STATE_PATH for multi-instance isolation)."""
+    override = str(os.environ.get("MYCLIPER_QUEUE_STATE_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return QUEUE_STATE_PATH
 
 NETWORK_ERROR_KEYWORDS = (
     "timed out", "timeout", "read operation", "connection reset",
@@ -106,25 +116,45 @@ def cleanup_downloaded_video_assets(
     return deleted
 
 
+def load_channel_queues_map() -> Dict[str, Dict[str, Any]]:
+    """Reads channel-routed queues exported by yt-studio-bot."""
+    if not CHANNEL_QUEUES_PATH.exists():
+        return {}
+    try:
+        with open(CHANNEL_QUEUES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        queues = data.get("queues", {})
+        return queues if isinstance(queues, dict) else {}
+    except Exception:
+        return {}
+
+
 def load_queue_state() -> Dict[str, Any]:
     """Loads saved queue items and options from queue_state.json."""
     default_state = {
         "subfolder_per_video": False,
+        "active_channel_id": "",
+        "channel_name": "",
+        "output_folder": "",
         "items": [
             {"url": "", "timestamps": ""},
             {"url": "", "timestamps": ""},
         ],
     }
-    if not QUEUE_STATE_PATH.exists():
+    state_path = get_queue_state_path()
+    if not state_path.exists():
         return default_state
     try:
-        with open(QUEUE_STATE_PATH, "r", encoding="utf-8") as f:
+        with open(state_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         items = data.get("items", [])
         if not isinstance(items, list) or not items:
             items = default_state["items"]
         return {
             "subfolder_per_video": bool(data.get("subfolder_per_video", False)),
+            "active_channel_id": str(data.get("active_channel_id", "")),
+            "channel_name": str(data.get("channel_name", "")),
+            "output_folder": str(data.get("output_folder", "")),
             "items": [
                 {
                     "url": str(it.get("url", "")),
@@ -137,20 +167,31 @@ def load_queue_state() -> Dict[str, Any]:
         return default_state
 
 
-def save_queue_state(subfolder_per_video: bool, items: List[Dict[str, str]]) -> None:
+def save_queue_state(
+    subfolder_per_video: bool,
+    items: List[Dict[str, str]],
+    active_channel_id: str = "",
+    channel_name: str = "",
+    output_folder: str = "",
+) -> None:
     """Atomically persists queue items and options to queue_state.json."""
     try:
         payload = {
             "subfolder_per_video": bool(subfolder_per_video),
+            "active_channel_id": str(active_channel_id or ""),
+            "channel_name": str(channel_name or ""),
+            "output_folder": str(output_folder or ""),
             "items": [
                 {"url": it.get("url", ""), "timestamps": it.get("timestamps", "")}
                 for it in items
             ],
         }
-        tmp = QUEUE_STATE_PATH.with_suffix(".tmp")
+        state_path = get_queue_state_path()
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, QUEUE_STATE_PATH)
+        os.replace(tmp, state_path)
     except Exception as e:
         print(f"[QueueState] Save warning: {e}")
 
@@ -438,6 +479,13 @@ class YouTubeQueuePanel(ctk.CTkFrame):
 
         state = load_queue_state()
         self.subfolder_var = ctk.BooleanVar(value=state.get("subfolder_per_video", False))
+        self.active_channel_id: str = str(state.get("active_channel_id", ""))
+        self.active_channel_name: str = str(state.get("channel_name", ""))
+        saved_storage_dir = str(load_saved_config().get("storage", {}).get("clips_output_dir") or "").strip()
+        self.routed_output_folder: str = str(state.get("output_folder", "")) or saved_storage_dir
+        self._channel_option_to_id: Dict[str, str] = {}
+        self._run_pipeline_after: bool = False
+        self._install_schedule_after: bool = False
 
         self._build_ui(state.get("items", []))
 
@@ -460,6 +508,72 @@ class YouTubeQueuePanel(ctk.CTkFrame):
             command=self._save_state,
         )
         self.switch_subfolder.pack(side="right")
+
+        # Channel-Routed Queue Bridge Bar
+        route_bar = ctk.CTkFrame(self, fg_color="#161d2f", corner_radius=8, border_width=1, border_color="#2a354d")
+        route_bar.pack(fill="x", padx=10, pady=(0, 6))
+
+        ctk.CTkLabel(
+            route_bar,
+            text="📡 Channel Queue:",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#cbd5e1",
+        ).pack(side="left", padx=(10, 6), pady=6)
+
+        self.channel_menu = ctk.CTkOptionMenu(
+            route_bar,
+            values=["Manual / Custom"],
+            width=210,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_channel_selected,
+        )
+        self.channel_menu.pack(side="left", padx=(0, 6), pady=6)
+
+        self.btn_sync_channel = ctk.CTkButton(
+            route_bar,
+            text="🔄 Load / Refresh",
+            width=112,
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#1d4ed8",
+            hover_color="#1e40af",
+            command=self._reload_selected_channel,
+        )
+        self.btn_sync_channel.pack(side="left", padx=(0, 8), pady=6)
+
+        self.lbl_routed_folder = ctk.CTkLabel(
+            route_bar,
+            text="📂 Ask on Start",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8",
+        )
+        self.lbl_routed_folder.pack(side="right", padx=(4, 10), pady=6)
+
+        self.btn_open_storage = ctk.CTkButton(
+            route_bar,
+            text="📁 Open",
+            width=64,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._open_storage_folder,
+        )
+        self.btn_open_storage.pack(side="right", padx=(0, 4), pady=6)
+
+        self.btn_change_storage = ctk.CTkButton(
+            route_bar,
+            text="💾 Storage",
+            width=82,
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#0f766e",
+            hover_color="#0d9488",
+            command=self._choose_storage_folder,
+        )
+        self.btn_change_storage.pack(side="right", padx=(0, 4), pady=6)
+        self._refresh_channel_menu(select_active=True)
 
         # Preset summary banner
         self.lbl_preset_summary = ctk.CTkLabel(
@@ -519,9 +633,20 @@ class YouTubeQueuePanel(ctk.CTkFrame):
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color="#10b981",
             hover_color="#059669",
-            command=self._start_queue,
+            command=lambda: self.start_queue(run_pipeline_after=False),
         )
         self.btn_start_queue.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.btn_run_pipeline = ctk.CTkButton(
+            act,
+            text="⚡ Run Whole Pipeline",
+            height=32,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            command=lambda: self.start_queue(run_pipeline_after=True),
+        )
+        self.btn_run_pipeline.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
         self.btn_stop_queue = ctk.CTkButton(
             act,
@@ -708,12 +833,153 @@ class YouTubeQueuePanel(ctk.CTkFrame):
             text_color="#94a3b8",
         )
 
+    def _refresh_channel_menu(self, select_active: bool = False):
+        queues = load_channel_queues_map()
+        options = ["Manual / Custom"]
+        mapping: Dict[str, str] = {"Manual / Custom": ""}
+        selected_label = "Manual / Custom"
+        for pid, q in queues.items():
+            cnt = len(q.get("items", []))
+            label = f"{q.get('name', pid)} ({cnt})"
+            options.append(label)
+            mapping[label] = pid
+            if select_active and pid == self.active_channel_id:
+                selected_label = label
+        self._channel_option_to_id = mapping
+        self.channel_menu.configure(values=options)
+        if select_active:
+            self.channel_menu.set(selected_label)
+            self._update_routed_folder_label()
+
+    def _update_routed_folder_label(self):
+        if self.routed_output_folder:
+            folder_name = Path(self.routed_output_folder).name or self.routed_output_folder
+            self.lbl_routed_folder.configure(text=f"📂 → {folder_name}", text_color="#4ade80")
+        else:
+            self.lbl_routed_folder.configure(text="📂 Ask on Start", text_color="#94a3b8")
+
+    def _open_storage_folder(self):
+        target = Path(self.routed_output_folder).expanduser() if self.routed_output_folder else get_clips_output_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["open", str(target)], check=False)
+
+    def _choose_storage_folder(self):
+        if self.is_running:
+            messagebox.showwarning("Busy", "Stop the running queue before changing clip storage.")
+            return
+        initial = (
+            self.routed_output_folder
+            if self.routed_output_folder and Path(self.routed_output_folder).expanduser().exists()
+            else str(get_clips_output_dir().parent)
+        )
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="Select Clip Storage Folder",
+            initialdir=initial,
+        )
+        if not chosen:
+            return
+        chosen_path = Path(chosen).expanduser()
+        chosen_path.mkdir(parents=True, exist_ok=True)
+        self.routed_output_folder = str(chosen_path)
+        self.app._last_export_dir = chosen_path
+        if hasattr(self.app, "storage_config"):
+            self.app.storage_config["clips_output_dir"] = str(chosen_path)
+            self.app._save_persistent_config()
+        else:
+            cfg = load_saved_config()
+            cfg.setdefault("storage", {})["clips_output_dir"] = str(chosen_path)
+            save_saved_config(cfg)
+        self._update_routed_folder_label()
+        self._save_state()
+        if self.active_channel_id and CHANNEL_QUEUES_PATH.exists():
+            try:
+                with CHANNEL_QUEUES_PATH.open("r", encoding="utf-8") as f:
+                    doc = json.load(f)
+                if self.active_channel_id in doc.get("queues", {}):
+                    doc["queues"][self.active_channel_id]["output_folder"] = str(chosen_path)
+                    tmp = CHANNEL_QUEUES_PATH.with_suffix(".tmp")
+                    with tmp.open("w", encoding="utf-8") as f:
+                        json.dump(doc, f, indent=2, ensure_ascii=False)
+                    os.replace(tmp, CHANNEL_QUEUES_PATH)
+            except Exception as exc:
+                print(f"[StorageSync] Warning: {exc}")
+        self.queue_status_label.configure(text=f"💾 Clip storage set to: {chosen_path}", text_color="#4ade80")
+
+    def _on_channel_selected(self, label: str):
+        pid = self._channel_option_to_id.get(label, "")
+        self.active_channel_id = pid
+        if not pid:
+            self.active_channel_name = ""
+            self.routed_output_folder = ""
+            self._update_routed_folder_label()
+            self._save_state()
+            return
+        self._load_channel_into_cards(pid)
+
+    def _reload_selected_channel(self):
+        self._refresh_channel_menu(select_active=False)
+        cur_label = self.channel_menu.get()
+        pid = self._channel_option_to_id.get(cur_label, "") or self.active_channel_id
+        if pid:
+            self._load_channel_into_cards(pid)
+        else:
+            # Reload directly from queue_state.json (e.g. pushed from Web UI)
+            state = load_queue_state()
+            self.active_channel_id = str(state.get("active_channel_id", ""))
+            self.active_channel_name = str(state.get("channel_name", ""))
+            self.routed_output_folder = str(state.get("output_folder", ""))
+            self.subfolder_var.set(bool(state.get("subfolder_per_video", False)))
+            self._replace_cards(state.get("items", []))
+            self._refresh_channel_menu(select_active=True)
+            self.queue_status_label.configure(text="🔄 Reloaded queue from queue_state.json", text_color="#38bdf8")
+
+    def _load_channel_into_cards(self, pid: str):
+        if self.is_running:
+            messagebox.showwarning("Busy", "Stop the running queue before switching channels.")
+            return
+        queues = load_channel_queues_map()
+        q = queues.get(pid)
+        if not q:
+            messagebox.showwarning("Not Found", f"Channel queue '{pid}' not found.")
+            return
+        self.active_channel_id = pid
+        self.active_channel_name = str(q.get("name", pid))
+        self.routed_output_folder = str(q.get("output_folder", ""))
+        self.subfolder_var.set(bool(q.get("subfolder_per_video", False)))
+        items = [
+            {"url": it.get("url", ""), "timestamps": it.get("timestamps", "")}
+            for it in q.get("items", [])
+        ]
+        self._replace_cards(items)
+        self._refresh_channel_menu(select_active=True)
+        self._save_state()
+        self.queue_status_label.configure(
+            text=f"📡 Loaded {len([i for i in items if i.get('url')])} video(s) for '{self.active_channel_name}'",
+            text_color="#4ade80",
+        )
+
+    def _replace_cards(self, items: List[Dict[str, str]]):
+        for c in self.cards:
+            c.destroy()
+        self.cards.clear()
+        for it in items:
+            self.add_card(it.get("url", ""), it.get("timestamps", ""), save=False)
+        if not self.cards:
+            self.add_card("", "", save=False)
+
     def _save_state(self):
         items = [
             {"url": c.get_url(), "timestamps": c.get_timestamps_text()}
             for c in self.cards
         ]
-        save_queue_state(self.subfolder_var.get(), items)
+        save_queue_state(
+            self.subfolder_var.get(),
+            items,
+            active_channel_id=self.active_channel_id,
+            channel_name=self.active_channel_name,
+            output_folder=self.routed_output_folder,
+        )
 
     def _check_all_clicked(self):
         ready = 0
@@ -744,9 +1010,15 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         )
 
     def _start_queue(self):
+        self.start_queue(run_pipeline_after=False)
+
+    def start_queue(self, run_pipeline_after: bool = False, install_schedule: bool = False, auto_confirm: bool = False):
         if self.is_running or self.app.is_rendering:
             messagebox.showwarning("Busy", "A render or queue job is already running.")
             return
+
+        self._run_pipeline_after = bool(run_pipeline_after)
+        self._install_schedule_after = bool(install_schedule)
 
         non_empty = [c for c in self.cards if c.get_url() or c.get_timestamps_text()]
         if not non_empty:
@@ -793,6 +1065,20 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         if not valid_cards:
             return
 
+        if self.routed_output_folder:
+            chosen_dir = Path(self.routed_output_folder).expanduser()
+            chosen_dir.mkdir(parents=True, exist_ok=True)
+            self.app._last_export_dir = chosen_dir
+        elif auto_confirm:
+            chosen_dir = get_clips_output_dir()
+            chosen_dir.mkdir(parents=True, exist_ok=True)
+            self.app._last_export_dir = chosen_dir
+        else:
+            chosen_dir = self.app.ask_export_folder("YouTube Queue")
+            if chosen_dir is None:
+                return
+        self._current_export_dir = Path(chosen_dir)
+
         self._save_state()
         self.app._sync_to_active_config()
 
@@ -801,6 +1087,8 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.app.is_rendering = True
         self.app.is_cancelled = False
         self.btn_start_queue.configure(state="disabled", text="⏳ Running Queue...")
+        if hasattr(self, "btn_run_pipeline"):
+            self.btn_run_pipeline.configure(state="disabled", text="⏳ Running Pipeline...")
         self.btn_add_item.configure(state="disabled")
         self.btn_check_all.configure(state="disabled")
         self.btn_clear_all.configure(state="disabled")
@@ -810,11 +1098,15 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.queue_progress_bar.set(0.01)
         self._notify_speed_in_app()
         self.queue_status_label.configure(
-            text=f"🚀 Starting Queue ({len(valid_cards)} video(s))...",
+            text=f"🚀 Starting Queue ({len(valid_cards)} video(s)) → {self._current_export_dir.name}...",
             text_color="#38bdf8",
         )
 
-        threading.Thread(target=self._run_queue_thread, args=(valid_cards,), daemon=True).start()
+        threading.Thread(
+            target=self._run_queue_thread,
+            args=(valid_cards, self._current_export_dir),
+            daemon=True,
+        ).start()
 
     def stop_queue(self):
         """Stops the active queue download/render cleanly."""
@@ -830,7 +1122,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                 text_color="#f87171",
             )
 
-    def _run_queue_thread(self, cards: List[QueueItemCard]):
+    def _run_queue_thread(self, cards: List[QueueItemCard], base_out_dir: Optional[Path] = None):
         # Build deque of job dicts so failed items (>10 retries) can be moved to end once
         jobs = deque([
             {
@@ -1087,7 +1379,7 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                     )
 
                 # Output folder
-                base_out = BASE_DIR / "approved_clips"
+                base_out = Path(base_out_dir) if base_out_dir else (BASE_DIR / "approved_clips")
                 if subfolder_mode:
                     out_dir = base_out / sanitize_filename(video_title)
                 else:
@@ -1289,6 +1581,8 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.current_card = None
         self._dynamic_jobs = None
         self.btn_start_queue.configure(state="normal", text="🚀 Start Queue")
+        if hasattr(self, "btn_run_pipeline"):
+            self.btn_run_pipeline.configure(state="normal", text="⚡ Run Whole Pipeline")
         self.btn_add_item.configure(state="normal")
         self.btn_check_all.configure(state="normal")
         self.btn_clear_all.configure(state="normal")
@@ -1301,16 +1595,81 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         self.queue_status_label.configure(text="⏹️ Queue stopped. Ready to resume.", text_color="#f87171")
 
     def _on_queue_finished(self, completed: int, failed: int):
+        run_pipe = getattr(self, "_run_pipeline_after", False)
+        inst_sched = getattr(self, "_install_schedule_after", False)
+        self._run_pipeline_after = False
+        self._install_schedule_after = False
         self._unlock_ui()
         self.queue_progress_bar.set(1.0)
-        out_dir = BASE_DIR / "approved_clips"
+        out_dir = getattr(self, "_current_export_dir", None) or get_clips_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         summary = f"🎉 Queue Complete! {completed} video(s) clipped & cleaned up."
         if failed > 0:
             summary += f" ({failed} failed)"
         self.queue_status_label.configure(text=summary, text_color="#4ade80")
         subprocess.run(["open", str(out_dir)], check=False)
-        messagebox.showinfo("YouTube Queue Complete", summary + "\n\nOpened approved_clips folder in Finder.")
+
+        if run_pipe and completed > 0 and self.active_channel_id:
+            self._run_channel_uploaders_async(self.active_channel_id, inst_sched, summary)
+            return
+        if run_pipe and completed > 0 and not self.active_channel_id:
+            messagebox.showinfo(
+                "Queue Complete",
+                summary + f"\n\nClips saved to {out_dir}.\nSelect a Channel Queue to auto-publish to YouTube/Instagram.",
+            )
+            return
+        messagebox.showinfo("YouTube Queue Complete", summary + f"\n\nOpened {out_dir.name} folder in Finder.")
+
+    def _run_channel_uploaders_async(self, channel_id: str, install_schedule: bool, clip_summary: str):
+        """Run mapped YouTube/Instagram uploaders via pipeline_runner.py --upload-only after clipping."""
+        runner_script = BASE_DIR.parent / "costome thumbnial" / "yt-studio-bot" / "pipeline_runner.py"
+        if not runner_script.exists():
+            messagebox.showinfo("YouTube Queue Complete", clip_summary + "\n\n(pipeline_runner.py not found for upload.)")
+            return
+
+        self.queue_status_label.configure(
+            text=f"📤 Publishing clips for '{self.active_channel_name or channel_id}'...",
+            text_color="#38bdf8",
+        )
+        if hasattr(self, "btn_run_pipeline"):
+            self.btn_run_pipeline.configure(state="disabled", text="📤 Publishing...")
+
+        def _worker():
+            cmd = ["python3", str(runner_script), "--profile", channel_id, "--upload-only"]
+            if install_schedule:
+                cmd.append("--install-schedule")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(runner_script.parent),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                assert proc.stdout is not None
+                last_line = ""
+                for line in proc.stdout:
+                    clean = line.strip()
+                    if clean:
+                        last_line = clean
+                        self.after(0, lambda m=clean[:75]: self.queue_status_label.configure(text=f"📤 {m}", text_color="#38bdf8"))
+                rc = proc.wait()
+                self.after(0, lambda: self._on_uploaders_finished(rc, clip_summary, last_line))
+            except Exception as exc:
+                self.after(0, lambda: self._on_uploaders_finished(1, clip_summary, str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_uploaders_finished(self, rc: int, clip_summary: str, last_line: str):
+        if hasattr(self, "btn_run_pipeline"):
+            self.btn_run_pipeline.configure(state="normal", text="⚡ Run Whole Pipeline")
+        if rc == 0:
+            self.queue_status_label.configure(text="✅ Full Pipeline Complete (Clipped & Published)!", text_color="#4ade80")
+            messagebox.showinfo("Full Pipeline Complete", f"{clip_summary}\n\n✅ Channel uploaders finished!")
+        else:
+            self.queue_status_label.configure(text=f"⚠️ Upload finished with warnings: {last_line[:60]}", text_color="#f59e0b")
+            messagebox.showwarning("Pipeline Upload Warning", f"{clip_summary}\n\nUploader exited with code {rc}:\n{last_line}")
 
     def _on_queue_error(self, err: str):
         self._unlock_ui()

@@ -1,5 +1,5 @@
 #!/bin/bash
 # Double-click launcher for Studio Clipper on macOS
-cd "/Users/hariomsingh/Desktop/mycliper"
+cd "$(cd "$(dirname "$0")" && pwd)"
 source .venv/bin/activate
 python3 studio_app.py

@@ -1,7 +1,7 @@
 {
-  "active_mode": "videos",
+  "active_mode": "shorts",
   "shorts_config": {
-    "video_path": "",
+    "video_path": "/Users/hariomsingh/Downloads/WhatsApp Video 2026-02-28 at 23.53.28 (1).mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "9:16",
     "scale": 0.8,
@@ -18,7 +18,7 @@
     "vol": 0.15
   },
   "videos_config": {
-    "video_path": "",
+    "video_path": "/Users/hariomsingh/Downloads/WhatsApp Video 2026-02-28 at 23.53.28 (1).mp4",
     "ratio_str": "9:16 (Shorts/Reels)",
     "ratio_val": "16:9",
     "scale": 1.0,
@@ -68,12 +68,12 @@
   },
   "music": {
     "enabled": true,
-    "path": "/Users/hariomsingh/Downloads/2H Meditation Music  Creative Commons Background Music_MP3.mp3",
+    "path": "",
     "volume": 0.15
   },
   "skip_existing": false,
   "collapsed_sections": {
-    "sec1": true,
+    "sec1": false,
     "sec2": true,
     "sec3": true,
     "sec3_style": true,
@@ -96,5 +96,9 @@
     "noise_removal": true,
     "noise_intensity": "Low",
     "auto_delete_after_days": 2.0
+  },
+  "storage": {
+    "clips_output_dir": "",
+    "downloads_dir": ""
   }
 }

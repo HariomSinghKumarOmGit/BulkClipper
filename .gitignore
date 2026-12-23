@@ -49,4 +49,6 @@ assets/bottom_fade_*x*.png
 cookies.txt
 *cookies*.txt
 .yt_chrome_profile/
+.github_cloud_config.json
+cloud_output/
 

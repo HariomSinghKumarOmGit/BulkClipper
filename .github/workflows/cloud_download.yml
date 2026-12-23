@@ -1,0 +1,102 @@
+name: Cloud Download (Fast Internet)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "YouTube URL to download on GitHub internet"
+        required: true
+        type: string
+      quality:
+        description: "Quality (best, 1080p, 720p)"
+        required: false
+        type: string
+        default: "best"
+      extract_captions:
+        description: "Extract captions/subtitles"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  download:
+    name: Download Video on GitHub Internet
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout BulkClipper
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q -r requirements.txt
+
+      - name: Restore YouTube sign-in cookies (auto-login)
+        env:
+          YT_COOKIES_TXT: ${{ secrets.YT_COOKIES_TXT }}
+        run: |
+          if [ -n "$YT_COOKIES_TXT" ]; then
+            printf '%s\n' "$YT_COOKIES_TXT" > cookies.txt
+            chmod 600 cookies.txt
+          fi
+
+      - name: Download video using MyCliper yt_downloader
+        env:
+          GITHUB_ACTIONS: "true"
+          VIDEO_URL: ${{ inputs.video_url }}
+          QUALITY: ${{ inputs.quality }}
+          EXTRACT_CAPTIONS: ${{ inputs.extract_captions }}
+        run: |
+          mkdir -p cloud_dl
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from yt_downloader import YouTubeDownloader
+
+          out_dir = Path("cloud_dl")
+          dl = YouTubeDownloader(output_dir=out_dir, auto_cleanup_days=-1)
+          extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
+          path = dl.download(
+              os.environ["VIDEO_URL"].strip(),
+              quality=os.environ.get("QUALITY", "best"),
+              extract_captions=extract_cap,
+          )
+          if not path or not os.path.exists(path):
+              raise SystemExit("Cloud download failed.")
+          meta = {
+              "video_file": Path(path).name,
+              "caption_file": Path(dl.caption_filepath).name if dl.caption_filepath and os.path.exists(dl.caption_filepath) else "",
+              "thumbnail_file": Path(dl.thumbnail_filepath).name if dl.thumbnail_filepath and os.path.exists(dl.thumbnail_filepath) else "",
+              "video_title": dl.video_title or Path(path).stem,
+          }
+          with (out_dir / "_cloud_meta.json").open("w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2, ensure_ascii=False)
+          print("Cloud download complete:", meta)
+          PY
+
+      - name: Clean up sensitive cookies file
+        if: always()
+        run: rm -f cookies.txt
+
+      - name: Upload downloaded video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mycliper-download
+          path: cloud_dl/**
+          retention-days: 1

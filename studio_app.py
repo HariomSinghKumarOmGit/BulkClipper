@@ -18,6 +18,7 @@ import time
 import json
 import shutil
 import queue
+import argparse
 import threading
 import subprocess
 from pathlib import Path
@@ -43,7 +44,7 @@ from sub_utils import (
     find_matching_subtitles, clean_and_deoverlap_subtitles
 )
 from clip_tester import extract_thumbnail
-from config_manager import load_saved_config, save_saved_config
+from config_manager import get_clips_output_dir, load_saved_config, save_saved_config
 from yt_downloader import (
     YouTubeDownloader, DOWNLOADS_DIR, AUDIO_DOWNLOADS_DIR,
     cleanup_expired_youtube_videos, DEFAULT_EXPIRY_DAYS,
@@ -137,10 +138,38 @@ def get_pillow_font(font_name: str, size: int) -> ImageFont.FreeTypeFont:
 
 
 class StudioClipperApp(ctk.CTk):
-    def __init__(self):
+    def __init__(
+        self,
+        channel_id: Optional[str] = None,
+        ask_adjust: bool = False,
+        auto_run: bool = False,
+        from_pipeline: bool = False,
+        skip_upload: bool = False,
+        install_schedule: bool = False,
+        output_dir: Optional[str] = None,
+        instance_name: Optional[str] = None,
+    ):
         super().__init__()
 
-        self.title("Studio Video Clipper & Hardware Cropper (Offline Mac App)")
+        self.launch_channel_id = (channel_id or "").strip()
+        self.launch_ask_adjust = bool(ask_adjust)
+        self.launch_auto_run = bool(auto_run)
+        self.launch_from_pipeline = bool(from_pipeline)
+        self.launch_skip_upload = bool(skip_upload)
+        self.launch_install_schedule = bool(install_schedule)
+        self.launch_output_dir = str(Path(output_dir).expanduser()) if (output_dir or "").strip() else ""
+        self.launch_instance_name = (instance_name or "").strip()
+
+        title_base = "Studio Video Clipper & Hardware Cropper (Offline Mac App)"
+        if self.launch_instance_name and self.launch_output_dir:
+            self.title(f"{self.launch_instance_name} — {title_base} [{self.launch_output_dir}]")
+        elif self.launch_output_dir:
+            folder_label = Path(self.launch_output_dir).name or self.launch_output_dir
+            self.title(f"{folder_label} — {title_base} [{self.launch_output_dir}]")
+        elif self.launch_instance_name:
+            self.title(f"{self.launch_instance_name} — {title_base}")
+        else:
+            self.title(title_base)
         self.geometry("1160x780")
         self.minsize(1050, 700)
 
@@ -151,7 +180,7 @@ class StudioClipperApp(ctk.CTk):
         self.music_path: Optional[str] = None
         self.video_info: Dict[str, Any] = {}
         self.base_frame_image: Optional[Image.Image] = None
-        self.raw_frame_path = str(BASE_DIR / ".temp_raw_frame.jpg")
+        self.raw_frame_path = str(BASE_DIR / f".temp_raw_frame_{os.getpid()}.jpg")
 
         # YouTube Downloader state
         self.yt_downloader: Optional[YouTubeDownloader] = None
@@ -162,6 +191,10 @@ class StudioClipperApp(ctk.CTk):
         saved_cfg = load_saved_config()
         self.shorts_config = saved_cfg["shorts_config"]
         self.videos_config = saved_cfg["videos_config"]
+        self.storage_config = saved_cfg.get("storage", {"clips_output_dir": "", "downloads_dir": ""})
+        if self.launch_output_dir:
+            Path(self.launch_output_dir).mkdir(parents=True, exist_ok=True)
+            self.storage_config["clips_output_dir"] = self.launch_output_dir
         self.active_mode = saved_cfg.get("active_mode", "shorts")
         self.last_edit_mode = self.active_mode if self.active_mode in ("shorts", "videos") else "shorts"
 
@@ -260,6 +293,8 @@ class StudioClipperApp(ctk.CTk):
         self.is_rendering = False
         self.is_cancelled = False
         self.current_proc = None
+        self._last_export_dir: Optional[Path] = None
+        self._last_custom_export_dir: Optional[Path] = None
         self.skip_existing_var = ctk.BooleanVar(value=self.saved_skip_existing)
 
         self.encoders = get_available_encoders()
@@ -292,6 +327,139 @@ class StudioClipperApp(ctk.CTk):
             self.music_path = self.saved_music_path
             self.music_entry.delete(0, "end")
             self.music_entry.insert(0, self.saved_music_path)
+
+        if self.launch_output_dir and hasattr(self, "queue_panel"):
+            self.queue_panel.routed_output_folder = self.launch_output_dir
+            if hasattr(self.queue_panel, "_refresh_output_folder_label"):
+                self.queue_panel._refresh_output_folder_label()
+
+        if self.launch_channel_id and hasattr(self, "queue_panel"):
+            try:
+                self.queue_panel._load_channel_into_cards(self.launch_channel_id)
+                self._switch_mode("queue")
+            except Exception as exc:
+                print(f"[LaunchChannel] Warning: {exc}")
+        elif self.launch_ask_adjust and hasattr(self, "queue_panel"):
+            self._switch_mode("queue")
+
+        self.after(350, self._check_launch_adjustment_prompt)
+
+    def _check_launch_adjustment_prompt(self):
+        """Ask if the user wants any adjustments before running queued clips (both pipeline & offline)."""
+        if not hasattr(self, "queue_panel"):
+            return
+        valid_cards = [
+            c for c in self.queue_panel.cards
+            if (c.get_url().startswith("http://") or c.get_url().startswith("https://")) and c.get_entries()
+        ]
+        if not valid_cards and not self.launch_ask_adjust:
+            return
+        if not valid_cards:
+            return
+
+        if self.launch_auto_run:
+            self._switch_mode("queue")
+            self.queue_panel.start_queue(
+                run_pipeline_after=not self.launch_skip_upload,
+                install_schedule=self.launch_install_schedule,
+                auto_confirm=True,
+            )
+            return
+
+        ch_label = self.queue_panel.active_channel_name or self.queue_panel.active_channel_id or "Offline Queue"
+        out_dir = (
+            Path(self.queue_panel.routed_output_folder).expanduser()
+            if self.queue_panel.routed_output_folder
+            else get_clips_output_dir({"storage": getattr(self, "storage_config", {})})
+        )
+
+        modal = ctk.CTkToplevel(self)
+        modal.title("Queued Clips Ready — Any Adjustments?")
+        modal.geometry("520x270")
+        modal.resizable(False, False)
+        modal.transient(self)
+        modal.grab_set()
+
+        try:
+            self.update_idletasks()
+            mx = self.winfo_rootx() + (self.winfo_width() - 520) // 2
+            my = self.winfo_rooty() + (self.winfo_height() - 270) // 2
+            modal.geometry(f"520x270+{max(0, mx)}+{max(0, my)}")
+        except Exception:
+            pass
+
+        ctk.CTkLabel(
+            modal,
+            text=f"🎬 {len(valid_cards)} Video(s) Queued for '{ch_label}'",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).pack(padx=20, pady=(18, 6), anchor="w")
+
+        ctk.CTkLabel(
+            modal,
+            text=(
+                f"Clip Storage: {out_dir}\n\n"
+                "Do you want to make any adjustments (framing, subtitles, music, storage, or timestamps) "
+                "before running?"
+            ),
+            font=ctk.CTkFont(size=12),
+            text_color="#cbd5e1",
+            justify="left",
+            wraplength=480,
+        ).pack(padx=20, pady=(0, 16), anchor="w")
+
+        def _run_whole():
+            modal.destroy()
+            self._switch_mode("queue")
+            self.queue_panel.start_queue(
+                run_pipeline_after=not self.launch_skip_upload,
+                install_schedule=self.launch_install_schedule,
+                auto_confirm=True,
+            )
+
+        def _run_clips_only():
+            modal.destroy()
+            self._switch_mode("queue")
+            self.queue_panel.start_queue(
+                run_pipeline_after=False,
+                auto_confirm=True,
+            )
+
+        def _yes_adjust():
+            modal.destroy()
+
+        btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(0, 10))
+
+        if self.queue_panel.active_channel_id and not self.launch_skip_upload:
+            ctk.CTkButton(
+                btn_row,
+                text="⚡ No — Run Whole Pipeline",
+                fg_color="#7c3aed",
+                hover_color="#6d28d9",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                height=38,
+                command=_run_whole,
+            ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            btn_row,
+            text="🚀 No — Clip Only",
+            fg_color="#10b981",
+            hover_color="#059669",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=38,
+            command=_run_clips_only,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            modal,
+            text="🎛️ Yes — Let Me Adjust First (Go to Queue Later)",
+            fg_color="#334155",
+            hover_color="#475569",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            height=36,
+            command=_yes_adjust,
+        ).pack(fill="x", padx=20, pady=(0, 12))
 
     def _build_ui(self):
         # Configure layout (2 columns: left controls column minsize=460, right preview column expand)
@@ -3878,7 +4046,8 @@ class StudioClipperApp(ctk.CTk):
                     "noise_removal": self.yt_noise_removal_var.get() if hasattr(self, "yt_noise_removal_var") else True,
                     "noise_intensity": getattr(self, "yt_noise_intensity", "Medium"),
                     "auto_delete_after_days": getattr(self, "yt_auto_delete_days", DEFAULT_EXPIRY_DAYS)
-                }
+                },
+                "storage": getattr(self, "storage_config", {"clips_output_dir": "", "downloads_dir": ""}),
             }
             save_saved_config(cfg)
         except Exception:
@@ -5416,13 +5585,16 @@ class StudioClipperApp(ctk.CTk):
     # ==============================================================
     # COMMAND GENERATION & CLIPBOARD
     # ==============================================================
-    def _generate_command_string(self) -> str:
+    def _generate_command_string(self, output_dir: Optional[Path] = None) -> str:
         vid = self.video_entry.get().strip() or "video.mp4"
         base, ext = os.path.splitext(vid)
         self._sync_to_active_config()
         active_cfg = self.shorts_config if self.active_mode == "shorts" else self.videos_config
         tag = active_cfg["ratio_val"].replace(":", "")
-        out_name = f"{base}_{tag}_{self.active_mode}{ext or '.mp4'}"
+        if output_dir is not None:
+            out_name = str(Path(output_dir) / f"{Path(vid).stem}_{tag}_{self.active_mode}{ext or '.mp4'}")
+        else:
+            out_name = f"{base}_{tag}_{self.active_mode}{ext or '.mp4'}"
 
         parts = [
             sys.executable,
@@ -5764,6 +5936,120 @@ class StudioClipperApp(ctk.CTk):
         subprocess.run(["open", preview_file], check=False)
 
     # ==============================================================
+    # EXPORT DESTINATION POPUP
+    # ==============================================================
+    def ask_export_folder(self, context_label: str = "Export") -> Optional[Path]:
+        """Opens a modal popup asking whether to save to configured clip storage or choose another folder."""
+        default_dir = get_clips_output_dir({"storage": getattr(self, "storage_config", {})})
+        result: dict = {"path": None}
+
+        modal = ctk.CTkToplevel(self)
+        modal.title("Choose Export Folder")
+        modal.geometry("480x235")
+        modal.resizable(False, False)
+        modal.transient(self)
+        modal.grab_set()
+
+        # Center over main window
+        try:
+            self.update_idletasks()
+            mx = self.winfo_rootx() + (self.winfo_width() - 480) // 2
+            my = self.winfo_rooty() + (self.winfo_height() - 235) // 2
+            modal.geometry(f"480x235+{max(0, mx)}+{max(0, my)}")
+        except Exception:
+            pass
+
+        ctk.CTkLabel(
+            modal,
+            text=f"📁 Export Destination — {context_label}",
+            font=ctk.CTkFont(size=15, weight="bold"),
+        ).pack(padx=20, pady=(18, 6), anchor="w")
+
+        ctk.CTkLabel(
+            modal,
+            text=(
+                "Where should the exported clips/videos be saved?\n"
+                f"Default: {default_dir}"
+            ),
+            font=ctk.CTkFont(size=12),
+            text_color="#cbd5e1",
+            justify="left",
+            wraplength=440,
+        ).pack(padx=20, pady=(0, 16), anchor="w")
+
+        def _choose_approved():
+            default_dir.mkdir(parents=True, exist_ok=True)
+            result["path"] = default_dir
+            self._last_export_dir = default_dir
+            modal.destroy()
+
+        def _choose_other():
+            initial = (
+                str(self._last_custom_export_dir)
+                if self._last_custom_export_dir and self._last_custom_export_dir.exists()
+                else str(Path.home() / "Desktop")
+            )
+            chosen = filedialog.askdirectory(
+                parent=modal,
+                title=f"Select Folder for {context_label}",
+                initialdir=initial,
+            )
+            if chosen:
+                chosen_path = Path(chosen)
+                chosen_path.mkdir(parents=True, exist_ok=True)
+                self._last_custom_export_dir = chosen_path
+                self._last_export_dir = chosen_path
+                result["path"] = chosen_path
+                modal.destroy()
+
+        def _cancel():
+            result["path"] = None
+            modal.destroy()
+
+        btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+        btn_row.pack(fill="x", padx=20, pady=(0, 10))
+
+        ctk.CTkButton(
+            btn_row,
+            text="✅ Save to approved_clips",
+            fg_color="#10b981",
+            hover_color="#059669",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=40,
+            command=_choose_approved,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_row,
+            text="📂 Choose Other Folder...",
+            fg_color="#6366f1",
+            hover_color="#4f46e5",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=40,
+            command=_choose_other,
+        ).pack(side="left", fill="x", expand=True)
+
+        ctk.CTkButton(
+            modal,
+            text="Cancel",
+            fg_color="transparent",
+            border_width=1,
+            border_color="#475569",
+            hover_color="#334155",
+            text_color="#cbd5e1",
+            height=32,
+            width=100,
+            command=_cancel,
+        ).pack(pady=(4, 14))
+
+        modal.protocol("WM_DELETE_WINDOW", _cancel)
+        modal.bind("<Escape>", lambda e: _cancel())
+        modal.lift()
+        modal.focus_force()
+        self.wait_window(modal)
+        return result["path"]
+
+    # ==============================================================
     # WHOLE VIDEO BACKGROUND RUNNER
     # ==============================================================
     def _start_run_full_video(self):
@@ -5775,18 +6061,23 @@ class StudioClipperApp(ctk.CTk):
             messagebox.showwarning("Busy", "A render job is already running.")
             return
 
+        chosen_dir = self.ask_export_folder("Full Video Export")
+        if chosen_dir is None:
+            return
+
         self.is_rendering = True
+        self.is_cancelled = False
         self.btn_run_full.configure(state="disabled")
         self.btn_preview.configure(state="disabled")
         self.btn_multi_preview.configure(state="disabled")
-        self.status_label.configure(text="🚀 Launching full-length video hardware encoding...")
+        self.status_label.configure(text=f"🚀 Launching full-length video export → {chosen_dir.name}...")
         self.progress_bar.set(0.1)
 
-        threading.Thread(target=self._run_full_thread, daemon=True).start()
+        threading.Thread(target=self._run_full_thread, args=(chosen_dir,), daemon=True).start()
 
-    def _run_full_thread(self):
+    def _run_full_thread(self, output_dir: Optional[Path] = None):
         try:
-            cmd_str = self._generate_command_string()
+            cmd_str = self._generate_command_string(output_dir=output_dir)
             # Parse command parts
             import shlex
             cmd_args = shlex.split(cmd_str)
@@ -5815,7 +6106,7 @@ class StudioClipperApp(ctk.CTk):
                 return
 
             if ret == 0:
-                self.after(0, self._on_full_finished)
+                self.after(0, lambda d=output_dir: self._on_full_finished(d))
             else:
                 err_msg = f"FFmpeg process returned code {ret}"
                 self.after(0, lambda err=err_msg: self._on_full_error(err))
@@ -5825,14 +6116,19 @@ class StudioClipperApp(ctk.CTk):
                 err_msg = str(e)
                 self.after(0, lambda err=err_msg: self._on_full_error(err))
 
-    def _on_full_finished(self):
+    def _on_full_finished(self, output_dir: Optional[Path] = None):
         self.is_rendering = False
         self.btn_run_full.configure(state="normal")
         self.btn_preview.configure(state="normal")
         self.btn_multi_preview.configure(state="normal")
         self.progress_bar.set(1.0)
-        self.status_label.configure(text="🎉 Full video completed successfully!")
-        messagebox.showinfo("Render Complete", "Your full video has been processed at maximum hardware speed!")
+        if output_dir:
+            self.status_label.configure(text=f"🎉 Full video saved to {output_dir.name}!")
+            subprocess.run(["open", str(output_dir)], check=False)
+            messagebox.showinfo("Render Complete", f"Your full video has been saved to:\n{output_dir}")
+        else:
+            self.status_label.configure(text="🎉 Full video completed successfully!")
+            messagebox.showinfo("Render Complete", "Your full video has been processed at maximum hardware speed!")
 
     def _on_full_error(self, err_msg: str):
         self.is_rendering = False
@@ -5949,7 +6245,7 @@ class StudioClipperApp(ctk.CTk):
 
 
     def _open_approved_folder(self):
-        out_dir = BASE_DIR / "approved_clips"
+        out_dir = getattr(self, "_last_export_dir", None) or get_clips_output_dir({"storage": getattr(self, "storage_config", {})})
         out_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run(["open", str(out_dir)], check=False)
 
@@ -6057,6 +6353,10 @@ class StudioClipperApp(ctk.CTk):
             messagebox.showwarning("Busy", "A render job is already running.")
             return
 
+        chosen_dir = self.ask_export_folder("Batch Clips")
+        if chosen_dir is None:
+            return
+
         self.is_rendering = True
         self.is_cancelled = False
         self.current_proc = None
@@ -6065,14 +6365,14 @@ class StudioClipperApp(ctk.CTk):
         self.btn_multi_preview.configure(state="disabled")
         if hasattr(self, "btn_run_full"):
             self.btn_run_full.configure(state="disabled")
-        self.batch_status_label.configure(text=f"🚀 Starting batch cut of {len(entries)} clips...", text_color="#818cf8")
+        self.batch_status_label.configure(text=f"🚀 Starting batch cut of {len(entries)} clips → {chosen_dir.name}...", text_color="#818cf8")
         self.batch_progress_bar.set(0.01)
 
-        threading.Thread(target=self._run_batch_clips_thread, args=(entries,), daemon=True).start()
+        threading.Thread(target=self._run_batch_clips_thread, args=(entries, chosen_dir), daemon=True).start()
 
-    def _run_batch_clips_thread(self, entries):
+    def _run_batch_clips_thread(self, entries, out_dir: Optional[Path] = None):
         try:
-            out_dir = BASE_DIR / "approved_clips"
+            out_dir = Path(out_dir) if out_dir else (BASE_DIR / "approved_clips")
             out_dir.mkdir(parents=True, exist_ok=True)
 
             in_w = self.video_info.get("width", 1920)
@@ -6238,7 +6538,7 @@ class StudioClipperApp(ctk.CTk):
             if self.is_cancelled:
                 self.after(0, self._on_batch_cancelled)
             else:
-                done_txt = f"🎉 Done! All {total} clips saved into approved_clips."
+                done_txt = f"🎉 Done! All {total} clips saved into {out_dir.name}."
                 out_dir_path = str(out_dir)
                 self.after(0, lambda t=done_txt, d=out_dir_path: self._on_batch_finished(t, d))
         except (Exception, BaseException) as e:
@@ -6284,6 +6584,63 @@ class StudioClipperApp(ctk.CTk):
         messagebox.showerror("Batch Cut Failed", err)
 
 
+def _configure_instance_isolation(output_dir: str, channel_id: str, instance_slug: str) -> None:
+    """Isolate config & queue state per launched path/channel so multiple clippers don't overwrite each other."""
+    import hashlib
+    import re
+
+    slug = (instance_slug or "").strip()
+    if not slug and output_dir:
+        norm = str(Path(output_dir).expanduser().resolve())
+        base = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(norm).name or "path").strip("_")[:32] or "path"
+        digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:8]
+        slug = f"path_{base}_{digest}"
+    elif not slug and channel_id:
+        safe_ch = re.sub(r"[^a-zA-Z0-9_-]+", "_", channel_id).strip("_")[:40] or "channel"
+        slug = f"ch_{safe_ch}"
+
+    if not slug:
+        return
+
+    inst_dir = BASE_DIR / "instances" / slug
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = inst_dir / "clipper_config.json"
+    queue_file = inst_dir / "queue_state.json"
+
+    base_cfg_file = BASE_DIR / "clipper_config.json"
+    if not cfg_file.exists() and base_cfg_file.exists():
+        try:
+            shutil.copy2(base_cfg_file, cfg_file)
+        except Exception:
+            pass
+
+    os.environ["MYCLIPER_CONFIG_PATH"] = str(cfg_file)
+    os.environ["MYCLIPER_QUEUE_STATE_PATH"] = str(queue_file)
+
+
 if __name__ == "__main__":
-    app = StudioClipperApp()
+    parser = argparse.ArgumentParser(description="Studio Video Clipper (Offline Mac App)")
+    parser.add_argument("--channel", type=str, default="", help="Load a specific channel queue on launch")
+    parser.add_argument("--output-dir", "--path", dest="output_dir", type=str, default="", help="Destination folder for rendered clips")
+    parser.add_argument("--name", type=str, default="", help="Display label for this clipper window")
+    parser.add_argument("--instance", type=str, default="", help="Optional instance ID for isolated config/queue state")
+    parser.add_argument("--ask-adjust", action="store_true", help="Prompt whether user wants adjustments before running")
+    parser.add_argument("--auto-run", action="store_true", help="Skip adjustment prompt and immediately run the queue")
+    parser.add_argument("--from-pipeline", action="store_true", help="Launched from AutoHub pipeline")
+    parser.add_argument("--skip-upload", action="store_true", help="Skip auto-publishing after clipping")
+    parser.add_argument("--install-schedule", action="store_true", help="Install macOS daily upload schedule")
+    args, _ = parser.parse_known_args()
+
+    _configure_instance_isolation(args.output_dir, args.channel, args.instance)
+
+    app = StudioClipperApp(
+        channel_id=args.channel or None,
+        ask_adjust=args.ask_adjust,
+        auto_run=args.auto_run,
+        from_pipeline=args.from_pipeline,
+        skip_upload=args.skip_upload,
+        install_schedule=args.install_schedule,
+        output_dir=args.output_dir or None,
+        instance_name=args.name or None,
+    )
     app.mainloop()

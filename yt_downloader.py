@@ -825,6 +825,30 @@ class YouTubeDownloader:
             except Exception:
                 pass
 
+        # Transparent GitHub Actions fast-internet backend (zero UI changes)
+        if not os.environ.get("GITHUB_ACTIONS"):
+            try:
+                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                if is_cloud_backend_enabled():
+                    cloud_res = download_via_github(
+                        url=url,
+                        dest_dir=self.output_dir,
+                        quality=quality,
+                        extract_captions=extract_captions,
+                        progress_callback=self.progress_callback,
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    if self._cancel_requested:
+                        return None
+                    if cloud_res and cloud_res.get("video_path") and os.path.exists(cloud_res["video_path"]):
+                        self.downloaded_filepath = cloud_res["video_path"]
+                        self.caption_filepath = cloud_res.get("caption_path") or None
+                        self.thumbnail_filepath = cloud_res.get("thumbnail_path") or None
+                        self.video_title = cloud_res.get("video_title") or Path(cloud_res["video_path"]).stem
+                        return self.downloaded_filepath
+            except Exception as _cloud_exc:
+                print(f"[CloudBackend] Falling back to local download: {_cloud_exc}", flush=True)
+
         # Locate ffmpeg
         ffmpeg_bin = get_ffmpeg_bin()
         if not ffmpeg_bin:
