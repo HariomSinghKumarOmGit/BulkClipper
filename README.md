@@ -107,7 +107,16 @@ When downloading YouTube videos or running the **YouTube Queue**, YouTube may oc
 
 ---
 
-## 📝 Recent Updates (Nov 30, 2026)
+## 📝 Recent Updates (Dec 24, 2026)
+
+### ☁️ GitHub Actions Fast-Internet Download & Auto-Unzip Route (`c2caa3f` → `dbbb9eb`)
+- **Zero UI changes:** `studio_app.py` stays completely unchanged. Every YouTube download across `mycliper` (`download()`, `download_audio()`, and `download_subtitles()` in `yt_downloader.py`) transparently routes through GitHub Actions (`.github/workflows/cloud_download.yml`) when `use_cloud_backend: true` is set in the gitignored `.github_cloud_config.json`.
+- **Flow:** Local `mycliper` / `yt_queue.py` / `headless_queue.py` / `download_videos.py` / AutoHub Bot → auto-syncs `cookies.txt` to GitHub secret `YT_COOKIES_TXT` (via `PyNaCl` + SHA-256 change check) → runs `cloud_download.yml` on GitHub's fast internet → downloads `mycliper-download` ZIP → **auto-unzips** straight into `downloaded_videos/` (or `downloaded_videos/audio/`) and continues normally.
+- **Full cloud clipping option:** `.github/workflows/cloud_clipper.yml` + `cloud_runner.py` + `Run Cloud Clipper (Fast GitHub).command` run the whole clipping pipeline on GitHub and auto-unzip finished clips into your output folder.
+- **Commit range (`BulkClipper`):** `c2caa3f` (pre-cloud baseline) → `d98d670` (initial workflows, `cloud_runner.py`, auto cookie sync, video hook) → `dbbb9eb` (SSL `certifi` fix + `audio` & `subtitles` cloud modes).
+- **Local fallback:** Automatically falls back to normal local `yt-dlp` if disabled, offline, or inside `GITHUB_ACTIONS=true` (no loops).
+
+### Previous Updates (Nov 30, 2026)
 
 - **🔑 Direct YouTube Login (`yt_downloader.py`, `studio_app.py`):** Added `🔑 Login to YouTube` using an isolated browser profile (`.yt_chrome_profile/`) and CDP cookie extraction (`Storage.getCookies`) to save `cookies.txt` seamlessly without touching your main browser.
 - **🏷️ Top Title Overlay (`2B. Top Title Overlay`):** Burn customizable hook titles onto Shorts with style presets, fonts (default `Kohinoor Devanagari`), border/size controls, alignment, box width (bottom-anchored upward wrapping), and per-clip `| TOP:` batch overrides.
