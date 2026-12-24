@@ -1139,9 +1139,9 @@ class YouTubeQueuePanel(ctk.CTkFrame):
         failed_videos = 0
         subfolder_mode = self.subfolder_var.get()
 
-        # Snapshot user presets
-        q_sel = self.app.yt_quality_menu.get() if hasattr(self.app, "yt_quality_menu") else "Highest"
-        quality = "1080p" if "1080p" in q_sel else ("720p" if "720p" in q_sel else "best")
+        # Snapshot user presets (max video quality capped at 1080p)
+        q_sel = self.app.yt_quality_menu.get() if hasattr(self.app, "yt_quality_menu") else "1080p"
+        quality = "720p" if "720p" in q_sel else "1080p"
         auto_cap = self.app.yt_auto_captions_var.get() if hasattr(self.app, "yt_auto_captions_var") else True
         use_noise = (
             self.app.yt_noise_removal_var.get()
@@ -1235,9 +1235,11 @@ class YouTubeQueuePanel(ctk.CTkFrame):
                         pct = d.get("percent", 0.0)
                         st = d.get("status", "")
                         if st == "downloading":
-                            txt = f"⬇️ Downloading {pct:.0f}%" + (f" (Try {att})" if att > 1 else "")
+                            eta = str(d.get("eta", "") or "").strip()
+                            detail = f" ({eta})" if ("MB" in eta and "/" in eta) else ""
+                            txt = f"⬇️ Downloading {pct:.0f}%{detail}" + (f" (Try {att})" if att > 1 else "")
                             self.after(0, lambda c=card, t=txt: c.set_status(t, "#38bdf8", "#0284c7"))
-                            self.after(0, lambda s=f"[{ql}] {d.get('message', txt)}": self._set_global_status(s, "#38bdf8"))
+                            self.after(0, lambda s=f"[{ql}] {d.get('message') or txt}": self._set_global_status(s, "#38bdf8"))
                         elif st in ("processing", "merging"):
                             self.after(0, lambda c=card: c.set_status("⚡ Merging...", "#f59e0b", "#d97706"))
 

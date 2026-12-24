@@ -2739,12 +2739,12 @@ class StudioClipperApp(ctk.CTk):
 
         self.yt_quality_menu = ctk.CTkOptionMenu(
             act_row,
-            values=["Highest Available (4K/1080p)", "1080p Full HD", "720p HD"],
+            values=["1080p Full HD (Max)", "720p HD"],
             width=175,
             height=28,
             font=ctk.CTkFont(size=11)
         )
-        self.yt_quality_menu.set("Highest Available (4K/1080p)")
+        self.yt_quality_menu.set("1080p Full HD (Max)")
         self.yt_quality_menu.pack(side="left", padx=(0, 8))
 
         self.btn_yt_download = ctk.CTkButton(
@@ -3299,11 +3299,7 @@ class StudioClipperApp(ctk.CTk):
             self.yt_sub_url_entry.insert(0, url)
 
         q_sel = self.yt_quality_menu.get()
-        quality = "best"
-        if "1080p" in q_sel:
-            quality = "1080p"
-        elif "720p" in q_sel:
-            quality = "720p"
+        quality = "720p" if "720p" in q_sel else "1080p"
 
         self.is_yt_downloading = True
         self.btn_yt_download.configure(state="disabled", text="⏳ Starting...")

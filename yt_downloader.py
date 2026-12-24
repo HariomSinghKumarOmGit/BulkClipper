@@ -873,14 +873,12 @@ class YouTubeDownloader:
                 self.error_callback(err)
             return None
 
-        # Build format specifier based on quality selection
-        q_lower = quality.lower()
-        if "1080" in q_lower:
-            fmt = "bestvideo[height<=1080]+bestaudio/best"
-        elif "720" in q_lower:
-            fmt = "bestvideo[height<=720]+bestaudio/best"
+        # Build format specifier based on quality selection (hard max: 1080p)
+        q_lower = (quality or "1080p").lower()
+        if "720" in q_lower:
+            fmt = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
         else:
-            fmt = "bestvideo+bestaudio/best"
+            fmt = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
         outtmpl = str(self.output_dir / "%(title)s.%(ext)s")
 

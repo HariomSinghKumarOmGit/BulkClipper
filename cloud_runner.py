@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import io
 import json
 import os
+import shutil
 import ssl
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -25,7 +28,7 @@ import urllib.request
 import webbrowser
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / ".github_cloud_config.json"
@@ -130,27 +133,291 @@ def _gh_request(
         headers["Content-Type"] = "application/json"
 
     if follow_redirect_no_auth:
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                return None
-
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()), _NoRedirect)
-        req = urllib.request.Request(url, headers=headers, method=method)
-        try:
-            with opener.open(req, timeout=60) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308):
-                loc = e.headers.get("Location")
-                if not loc:
-                    raise
-                with urllib.request.urlopen(loc, timeout=300, context=_ssl_context()) as dl_resp:
-                    return dl_resp.read()
-            raise
+        dl_url = _resolve_redirect_url(url, token)
+        with urllib.request.urlopen(dl_url, timeout=60, context=_ssl_context()) as dl_resp:
+            return dl_resp.read()
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp:
         return resp.read()
+
+
+def _resolve_redirect_url(url: str, token: str) -> str:
+    """Resolve GitHub's 302 artifact download redirect and close the API socket immediately."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "MyCliper-CloudRunner/1.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            return None
+
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+        _NoRedirect,
+    )
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=60) as resp:
+            return resp.geturl() or url
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+        try:
+            e.close()
+        except Exception:
+            pass
+        if loc:
+            return loc
+        raise
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds > 86400 * 7:
+        return "..."
+    secs = int(round(seconds))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m}m"
+    if m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def _format_speed(bps: float) -> str:
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.2f} MB/s"
+    return f"{bps / 1024:.0f} KB/s"
+
+
+def _download_artifact_zip_to_disk(
+    api_download_url: str,
+    token: str,
+    dest_zip: Path,
+    expected_size: int = 0,
+    on_progress: Optional[Callable[[int, int, float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    max_retries: int = 8,
+    chunk_size: int = 256 * 1024,
+) -> bool:
+    """
+    Stream a GitHub Actions artifact ZIP directly to `dest_zip` on disk with:
+    - Low constant RAM usage (never buffers multi-GB ZIPs in memory)
+    - HTTP Range resume & fresh redirect URL resolution on transient drops
+    - Per-read timeout (60s) instead of a single silent blocking read
+    - Responsive cancel_check() and throttled progress callbacks
+    Returns True if completed, False if cancelled.
+    """
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_zip.with_suffix(dest_zip.suffix + ".part")
+    ctx = _ssl_context()
+    last_err: Optional[Exception] = None
+    downloaded = part_path.stat().st_size if part_path.exists() else 0
+    total_size = expected_size
+    start_ts = time.monotonic()
+    last_report_ts = 0.0
+    start_bytes = downloaded
+    ema_bps = 0.0
+    last_sample_ts = start_ts
+    last_sample_bytes = downloaded
+
+    for attempt in range(1, max_retries + 1):
+        if cancel_check and cancel_check():
+            return False
+
+        try:
+            dl_url = _resolve_redirect_url(api_download_url, token)
+            req_headers = {"User-Agent": "MyCliper-CloudRunner/1.0"}
+            resume_from = downloaded if downloaded > 0 else 0
+            if resume_from > 0:
+                req_headers["Range"] = f"bytes={resume_from}-"
+
+            req = urllib.request.Request(dl_url, headers=req_headers, method="GET")
+            try:
+                resp = urllib.request.urlopen(req, timeout=60, context=ctx)
+            except urllib.error.HTTPError as e:
+                if e.code == 416 and resume_from > 0:
+                    # Range not satisfiable: either complete or stale partial file.
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+                    if total_size > 0 and resume_from >= total_size:
+                        os.replace(part_path, dest_zip)
+                        return True
+                    downloaded = 0
+                    start_bytes = 0
+                    part_path.unlink(missing_ok=True)
+                    continue
+                raise
+
+            with resp:
+                status = getattr(resp, "status", resp.getcode())
+                if resume_from > 0 and status == 206:
+                    mode = "ab"
+                    cr = resp.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        try:
+                            total_str = cr.split("/", 1)[1].strip()
+                            if total_str.isdigit():
+                                total_size = int(total_str)
+                        except Exception:
+                            pass
+                else:
+                    # Server returned 200 OK (ignored Range or fresh download)
+                    downloaded = 0
+                    start_bytes = 0
+                    last_sample_bytes = 0
+                    last_sample_ts = time.monotonic()
+                    mode = "wb"
+                    cl = resp.headers.get("Content-Length", "")
+                    if cl.isdigit():
+                        total_size = int(cl)
+
+                if total_size <= 0 and expected_size > 0:
+                    total_size = expected_size
+
+                with part_path.open(mode) as out_f:
+                    while True:
+                        if cancel_check and cancel_check():
+                            return False
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+
+                        now = time.monotonic()
+                        if now - last_report_ts >= 0.5:
+                            dt = max(now - last_sample_ts, 0.001)
+                            inst_bps = max(downloaded - last_sample_bytes, 0) / dt
+                            ema_bps = inst_bps if ema_bps <= 0 else (0.35 * inst_bps + 0.65 * ema_bps)
+                            last_sample_ts = now
+                            last_sample_bytes = downloaded
+                            last_report_ts = now
+                            if on_progress:
+                                eta_s = ((total_size - downloaded) / ema_bps) if (total_size > downloaded and ema_bps > 0) else 0.0
+                                on_progress(downloaded, total_size, ema_bps, _format_eta(eta_s))
+
+            if total_size > 0 and downloaded < total_size:
+                raise urllib.error.ContentTooShortError(
+                    f"Download ended early ({downloaded}/{total_size} bytes)",
+                    None,
+                )
+
+            if on_progress:
+                elapsed = max(time.monotonic() - start_ts, 0.001)
+                avg_bps = max(downloaded - start_bytes, 0) / elapsed
+                on_progress(downloaded, max(total_size, downloaded), avg_bps or ema_bps, "0s")
+
+            os.replace(part_path, dest_zip)
+            return True
+
+        except (urllib.error.URLError, TimeoutError, OSError, io.BlockingIOError) as exc:
+            last_err = exc
+            # Keep partial bytes on disk so the next attempt resumes with Range
+            if part_path.exists():
+                downloaded = part_path.stat().st_size
+            if attempt >= max_retries:
+                break
+            wait_s = min(3 * attempt, 15)
+            if on_progress:
+                dl_mb = downloaded / (1024 * 1024)
+                tot_mb = (total_size / (1024 * 1024)) if total_size > 0 else 0.0
+                on_progress(
+                    downloaded,
+                    total_size,
+                    0.0,
+                    f"retrying in {wait_s}s ({attempt}/{max_retries}, {dl_mb:.1f}/{tot_mb:.1f} MB)",
+                )
+            for _ in range(wait_s * 2):
+                if cancel_check and cancel_check():
+                    return False
+                time.sleep(0.5)
+
+    if last_err is not None:
+        raise RuntimeError(f"Artifact download failed after {max_retries} attempts: {last_err}") from last_err
+    raise RuntimeError(f"Artifact download failed after {max_retries} attempts.")
+
+
+def _extract_zip_from_disk(
+    zip_path: Path,
+    dest_dir: Path,
+    skip_names: Optional[Set[str]] = None,
+    on_meta: Optional[Callable[[Dict[str, Any]], None]] = None,
+    verbose: bool = False,
+) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+    skip_names = skip_names or set()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            rel = Path(member.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            if rel.name in skip_names:
+                if on_meta:
+                    with zf.open(member) as src:
+                        on_meta(json.loads(src.read().decode("utf-8")))
+                continue
+            out_path = dest_dir / rel
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member) as src, out_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            extracted += 1
+            if verbose:
+                print(f"  -> {out_path}")
+    return extracted
+
+
+_RUN_CLAIMS_PATH = Path(tempfile.gettempdir()) / "mycliper_gh_run_claims.json"
+
+
+def _list_recent_runs(repo: str, workflow: str, token: str, per_page: int = 15) -> list[Dict[str, Any]]:
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page={per_page}"
+    raw = _gh_request(url, token)
+    return json.loads(raw.decode("utf-8")).get("workflow_runs", [])
+
+
+def _claim_run_id(repo: str, workflow: str, run_id: int) -> bool:
+    """Atomically claim a GitHub Actions run_id across concurrent local clipper processes."""
+    lock_path = _RUN_CLAIMS_PATH.with_suffix(".lock")
+    now = time.time()
+    ttl = 7200.0
+    key = f"{repo}:{workflow}:{run_id}"
+    try:
+        with lock_path.open("a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                claims: Dict[str, float] = {}
+                if _RUN_CLAIMS_PATH.exists():
+                    try:
+                        loaded = json.loads(_RUN_CLAIMS_PATH.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            claims = {
+                                str(k): float(v)
+                                for k, v in loaded.items()
+                                if isinstance(v, (int, float)) and (now - float(v)) < ttl
+                            }
+                    except Exception:
+                        claims = {}
+                if key in claims:
+                    return False
+                claims[key] = now
+                tmp = _RUN_CLAIMS_PATH.with_suffix(".tmp")
+                tmp.write_text(json.dumps(claims), encoding="utf-8")
+                os.replace(tmp, _RUN_CLAIMS_PATH)
+                return True
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        return True
 
 
 def trigger_workflow(
@@ -174,26 +441,69 @@ def trigger_workflow(
     _gh_request(url, token, method="POST", body=payload)
 
 
-def find_latest_run(repo: str, workflow: str, token: str, after_ts: float) -> Optional[Dict[str, Any]]:
-    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=10"
-    raw = _gh_request(url, token)
-    runs = json.loads(raw.decode("utf-8")).get("workflow_runs", [])
+def find_latest_run(
+    repo: str,
+    workflow: str,
+    token: str,
+    after_ts: float,
+    exclude_ids: Optional[Set[int]] = None,
+    claim: bool = False,
+) -> Optional[Dict[str, Any]]:
+    runs = _list_recent_runs(repo, workflow, token, per_page=15)
+    excluded = exclude_ids or set()
+    # Prefer oldest matching unclaimed run created after dispatch (reduces cross-clipper collisions)
+    candidates = []
     for run in runs:
+        rid = int(run.get("id", 0) or 0)
+        if rid <= 0 or rid in excluded:
+            continue
+        if after_ts <= 0:
+            candidates.append(run)
+            continue
         created = str(run.get("created_at", ""))
-        # Compare ISO timestamp coarsely by parsing UTC
         try:
-            from datetime import datetime, timezone
+            from datetime import datetime
             dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-            if dt.timestamp() >= after_ts - 15:
-                return run
+            if dt.timestamp() >= after_ts - 5:
+                candidates.append(run)
         except Exception:
+            candidates.append(run)
+    if after_ts > 0:
+        candidates.sort(key=lambda r: int(r.get("id", 0) or 0))
+    for run in candidates:
+        rid = int(run["id"])
+        if not claim or _claim_run_id(repo, workflow, rid):
             return run
-    return runs[0] if runs else None
+    return None
 
 
 def get_run(repo: str, run_id: int, token: str) -> Dict[str, Any]:
     url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}"
     return json.loads(_gh_request(url, token).decode("utf-8"))
+
+
+def _delete_artifact(repo: str, artifact_id: int, token: str) -> bool:
+    """Delete a GitHub Actions artifact after download+unzip to clear cloud storage."""
+    if not artifact_id:
+        return False
+    url = f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}"
+    try:
+        _gh_request(url, token, method="DELETE")
+        print(f"[CloudRunner] Deleted GitHub artifact #{artifact_id} (cloud storage cleared).", flush=True)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return True
+        print(f"[CloudRunner] Artifact cleanup warning (HTTP {e.code}) for #{artifact_id}.", flush=True)
+        return False
+    except Exception as exc:
+        print(f"[CloudRunner] Artifact cleanup warning for #{artifact_id}: {exc}", flush=True)
+        return False
+
+
+def _normalize_quality_max_1080(quality: str) -> str:
+    q = (quality or "1080p").strip().lower()
+    return "720p" if "720" in q else "1080p"
 
 
 def download_and_extract_artifact(repo: str, run_id: int, token: str, dest_dir: Path) -> int:
@@ -206,28 +516,45 @@ def download_and_extract_artifact(repo: str, run_id: int, token: str, dest_dir: 
         return 0
 
     dl_url = target["archive_download_url"]
-    size_mb = target.get("size_in_bytes", 0) / (1024 * 1024)
+    expected_bytes = int(target.get("size_in_bytes", 0) or 0)
+    size_mb = expected_bytes / (1024 * 1024)
     print(f"[CloudRunner] Downloading '{ARTIFACT_NAME}' ({size_mb:.1f} MB)...")
-    zip_bytes = _gh_request(dl_url, token, follow_redirect_no_auth=True)
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    extracted = 0
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            rel = Path(member.filename)
-            # Prevent path traversal
-            if rel.is_absolute() or ".." in rel.parts:
-                continue
-            out_path = dest_dir / rel
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(member) as src, out_path.open("wb") as dst:
-                dst.write(src.read())
-            extracted += 1
-            print(f"  -> {out_path}")
+    tmp_zip = dest_dir / f".cloud_clips_{run_id}.zip"
+    last_print = 0.0
+
+    def _cli_prog(done: int, total: int, bps: float, eta: str) -> None:
+        nonlocal last_print
+        now = time.monotonic()
+        if done < total and (now - last_print) < 2.0:
+            return
+        last_print = now
+        tot_s = f"{total / (1024 * 1024):.1f} MB" if total > 0 else "?"
+        pct_s = f"{(done / total) * 100:.1f}%" if total > 0 else ""
+        print(
+            f"[CloudRunner]   {pct_s} ({done / (1024 * 1024):.1f} / {tot_s}) "
+            f"@ {_format_speed(bps)} | ETA {eta}",
+            flush=True,
+        )
+
+    try:
+        ok = _download_artifact_zip_to_disk(
+            dl_url,
+            token,
+            tmp_zip,
+            expected_size=expected_bytes,
+            on_progress=_cli_prog,
+        )
+        if not ok:
+            return 0
+        extracted = _extract_zip_from_disk(tmp_zip, dest_dir, verbose=True)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+        tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
 
     print(f"[CloudRunner] Auto-unzipped {extracted} file(s) into: {dest_dir}")
+    if extracted > 0 and target.get("id"):
+        _delete_artifact(repo, int(target["id"]), token)
     return extracted
 
 
@@ -365,7 +692,7 @@ def is_strict_cloud_only() -> bool:
 def download_via_github(
     url: str,
     dest_dir: Path,
-    quality: str = "best",
+    quality: str = "1080p",
     extract_captions: bool = True,
     mode: str = "video",
     sub_lang: str = "en",
@@ -375,9 +702,10 @@ def download_via_github(
 ) -> Optional[Dict[str, str]]:
     """
     Transparent backend downloader for YouTubeDownloader (video, audio, subtitles).
-    Runs `cloud_download.yml` on GitHub's fast internet, downloads the
-    `mycliper-download` artifact, unzips it directly into `dest_dir`,
-    and returns metadata dict: {video_path, caption_path, thumbnail_path, video_title}.
+    Runs `cloud_download.yml` on GitHub's fast internet (capped at 1080p max),
+    streams the `mycliper-download` artifact to disk, unzips it into `dest_dir`,
+    clears the temporary ZIP and deletes the GitHub artifact afterward, and
+    returns metadata dict: {video_path, caption_path, thumbnail_path, video_title}.
     """
     cfg = load_cloud_config()
     repo = str(cfg.get("repo", DEFAULT_REPO))
@@ -387,16 +715,18 @@ def download_via_github(
         return None
 
     mode_clean = (mode or "video").strip().lower()
+    quality_clean = _normalize_quality_max_1080(quality)
 
-    def _report(status: str, pct: float = 0.0, msg: str = "") -> None:
+    def _report(status: str, pct: float = 0.0, msg: str = "", speed: str = "GitHub Cloud", eta: str = "") -> None:
         if progress_callback:
             try:
                 progress_callback({
                     "phase": "download",
                     "status": status,
                     "percent": pct,
-                    "speed": "GitHub Cloud",
-                    "eta": msg,
+                    "speed": speed,
+                    "eta": eta or msg,
+                    "message": msg,
                 })
             except Exception:
                 pass
@@ -404,6 +734,11 @@ def download_via_github(
     wf = "cloud_download.yml"
     # Auto-sync local cookies.txt -> GitHub secret whenever it changes
     sync_cookies_to_github(cfg)
+    existing_ids: Set[int] = set()
+    try:
+        existing_ids = {int(r.get("id", 0) or 0) for r in _list_recent_runs(repo, wf, token, per_page=15)}
+    except Exception:
+        pass
     started_at = time.time()
     _report("downloading", 5.0, f"Starting GitHub Actions ({mode_clean})...")
     _gh_request(
@@ -415,7 +750,7 @@ def download_via_github(
             "inputs": {
                 "video_url": url,
                 "mode": mode_clean,
-                "quality": quality,
+                "quality": quality_clean,
                 "extract_captions": bool(extract_captions),
                 "sub_lang": sub_lang,
                 "as_txt": bool(as_txt),
@@ -424,11 +759,18 @@ def download_via_github(
     )
 
     run = None
-    for _ in range(20):
+    for _ in range(25):
         if cancel_check and cancel_check():
             return None
         time.sleep(3)
-        run = find_latest_run(repo, wf, token, after_ts=started_at)
+        run = find_latest_run(
+            repo,
+            wf,
+            token,
+            after_ts=started_at,
+            exclude_ids=existing_ids,
+            claim=True,
+        )
         if run:
             break
     if not run:
@@ -442,9 +784,9 @@ def download_via_github(
         status = info.get("status", "")
         conclusion = info.get("conclusion", "")
         if status == "queued":
-            _report("downloading", 15.0, "Queued on GitHub...")
+            _report("downloading", 15.0, "Queued on GitHub Actions...")
         elif status == "in_progress":
-            _report("downloading", 45.0, "Downloading on GitHub internet...")
+            _report("downloading", 45.0, "Downloading video on GitHub internet...")
         if status == "completed":
             if conclusion != "success":
                 raise RuntimeError(f"GitHub Actions download failed ({conclusion}). Check run #{run_id}.")
@@ -459,29 +801,54 @@ def download_via_github(
     if not target:
         raise RuntimeError(f"No 'mycliper-download' artifact found for run #{run_id}.")
 
-    zip_bytes = _gh_request(target["archive_download_url"], token, follow_redirect_no_auth=True)
-    _report("downloading", 92.0, "Auto-unzipping into downloaded_videos...")
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    expected_bytes = int(target.get("size_in_bytes", 0) or 0)
+    tmp_zip = dest_dir / f".cloud_dl_{run_id}.zip"
+
+    def _on_zip_progress(done: int, total: int, bps: float, eta: str) -> None:
+        done_mb = done / (1024 * 1024)
+        if total > 0:
+            frac = min(max(done / total, 0.0), 1.0)
+            pct = 80.0 + frac * 15.0
+            tot_mb = total / (1024 * 1024)
+            msg = f"Fetching ZIP: {done_mb:.1f}/{tot_mb:.1f} MB ({_format_speed(bps)}, ETA {eta})"
+            short_eta = f"{done_mb:.0f}/{tot_mb:.0f} MB"
+        else:
+            pct = 82.0
+            msg = f"Fetching ZIP: {done_mb:.1f} MB ({_format_speed(bps)})"
+            short_eta = f"{done_mb:.0f} MB"
+        _report("downloading", pct, msg, speed=_format_speed(bps), eta=short_eta)
+
     meta: Dict[str, Any] = {}
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            rel = Path(member.filename)
-            if rel.is_absolute() or ".." in rel.parts:
-                continue
-            if rel.name == "_cloud_meta.json":
-                meta = json.loads(zf.read(member).decode("utf-8"))
-                continue
-            out_path = dest_dir / rel
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(member) as src, out_path.open("wb") as dst:
-                dst.write(src.read())
+    try:
+        completed = _download_artifact_zip_to_disk(
+            target["archive_download_url"],
+            token,
+            tmp_zip,
+            expected_size=expected_bytes,
+            on_progress=_on_zip_progress,
+            cancel_check=cancel_check,
+        )
+        if not completed:
+            return None
+        _report("downloading", 96.0, "Auto-unzipping into downloaded_videos...")
+        _extract_zip_from_disk(
+            tmp_zip,
+            dest_dir,
+            skip_names={"_cloud_meta.json"},
+            on_meta=lambda m: meta.update(m),
+        )
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+        tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
 
     v_name = str(meta.get("video_file", "") or "")
     v_path = dest_dir / v_name if v_name else None
     if not v_path or not v_path.exists():
         raise RuntimeError("Cloud artifact did not contain the downloaded video file.")
+
+    # Clear the GitHub Actions artifact right after verifying local extraction
+    if target.get("id"):
+        _delete_artifact(repo, int(target["id"]), token)
 
     c_name = str(meta.get("caption_file", "") or "")
     t_name = str(meta.get("thumbnail_file", "") or "")

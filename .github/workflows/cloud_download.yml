@@ -13,10 +13,10 @@ on:
         type: string
         default: "video"
       quality:
-        description: "Quality (best, 1080p, 720p)"
+        description: "Quality (1080p max, or 720p)"
         required: false
         type: string
-        default: "best"
+        default: "1080p"
       extract_captions:
         description: "Extract captions/subtitles (video mode)"
         required: false
@@ -96,7 +96,8 @@ jobs:
           out_dir = Path("cloud_dl")
           url = os.environ["VIDEO_URL"].strip()
           mode = os.environ.get("MODE", "video").strip().lower() or "video"
-          quality = os.environ.get("QUALITY", "best").strip() or "best"
+          raw_quality = os.environ.get("QUALITY", "1080p").strip().lower() or "1080p"
+          quality = "720p" if "720" in raw_quality else "1080p"
           extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
           sub_lang = os.environ.get("SUB_LANG", "en").strip() or "en"
           as_txt = os.environ.get("AS_TXT", "false").lower() == "true"
@@ -113,9 +114,7 @@ jobs:
           # Fallback: try direct yt-dlp CLI with alternate YouTube player clients + cookies
           if not path or not os.path.exists(path):
               print(f"Primary MyCliper download failed (mode={mode}); trying alternate player clients...", flush=True)
-              fmt = "bestvideo[height<=1080]+bestaudio/best" if "1080" in quality else (
-                  "bestvideo[height<=720]+bestaudio/best" if "720" in quality else "bestvideo+bestaudio/best"
-              )
+              fmt = "bestvideo[height<=720]+bestaudio/best[height<=720]/best" if "720" in quality else "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
               cookie_args = ["--cookies", "cookies.txt"] if Path("cookies.txt").exists() else []
               clients_list = ["tv,web_safari", "mweb,tv", "android_vr,ios", "web_embedded,tv"]
               for clients in clients_list:
