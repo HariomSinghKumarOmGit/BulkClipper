@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -101,6 +102,14 @@ def resolve_local_output_dir(cfg: Dict[str, Any], override: Optional[str] = None
     return p
 
 
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
 def _gh_request(
     url: str,
     token: str,
@@ -125,7 +134,7 @@ def _gh_request(
             def redirect_request(self, req, fp, code, msg, hdrs, newurl):
                 return None
 
-        opener = urllib.request.build_opener(_NoRedirect)
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()), _NoRedirect)
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
             with opener.open(req, timeout=60) as resp:
@@ -135,12 +144,12 @@ def _gh_request(
                 loc = e.headers.get("Location")
                 if not loc:
                     raise
-                with urllib.request.urlopen(loc, timeout=300) as dl_resp:
+                with urllib.request.urlopen(loc, timeout=300, context=_ssl_context()) as dl_resp:
                     return dl_resp.read()
             raise
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp:
         return resp.read()
 
 
@@ -326,11 +335,14 @@ def download_via_github(
     dest_dir: Path,
     quality: str = "best",
     extract_captions: bool = True,
+    mode: str = "video",
+    sub_lang: str = "en",
+    as_txt: bool = False,
     progress_callback: Optional[Any] = None,
     cancel_check: Optional[Any] = None,
 ) -> Optional[Dict[str, str]]:
     """
-    Transparent backend downloader for YouTubeDownloader.download().
+    Transparent backend downloader for YouTubeDownloader (video, audio, subtitles).
     Runs `cloud_download.yml` on GitHub's fast internet, downloads the
     `mycliper-download` artifact, unzips it directly into `dest_dir`,
     and returns metadata dict: {video_path, caption_path, thumbnail_path, video_title}.
@@ -341,6 +353,8 @@ def download_via_github(
     token = os.environ.get("GITHUB_TOKEN", "").strip() or str(cfg.get("github_token", "")).strip()
     if not token:
         return None
+
+    mode_clean = (mode or "video").strip().lower()
 
     def _report(status: str, pct: float = 0.0, msg: str = "") -> None:
         if progress_callback:
@@ -359,7 +373,7 @@ def download_via_github(
     # Auto-sync local cookies.txt -> GitHub secret whenever it changes
     sync_cookies_to_github(cfg)
     started_at = time.time()
-    _report("downloading", 5.0, "Starting GitHub Actions...")
+    _report("downloading", 5.0, f"Starting GitHub Actions ({mode_clean})...")
     _gh_request(
         f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/dispatches",
         token,
@@ -368,8 +382,11 @@ def download_via_github(
             "ref": ref,
             "inputs": {
                 "video_url": url,
+                "mode": mode_clean,
                 "quality": quality,
                 "extract_captions": bool(extract_captions),
+                "sub_lang": sub_lang,
+                "as_txt": bool(as_txt),
             },
         },
     )

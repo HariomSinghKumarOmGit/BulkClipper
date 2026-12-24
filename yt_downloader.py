@@ -1136,6 +1136,25 @@ class YouTubeDownloader:
         target_dir = Path(output_dir) if output_dir else AUDIO_DOWNLOADS_DIR
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        # Transparent GitHub Actions fast-internet backend (audio mode)
+        if not os.environ.get("GITHUB_ACTIONS"):
+            try:
+                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                if is_cloud_backend_enabled():
+                    cloud_res = download_via_github(
+                        url=url,
+                        dest_dir=target_dir,
+                        mode="audio",
+                        progress_callback=self.progress_callback,
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    if self._cancel_requested:
+                        return None
+                    if cloud_res and cloud_res.get("video_path") and os.path.exists(cloud_res["video_path"]):
+                        return cloud_res["video_path"]
+            except Exception as _cloud_exc:
+                print(f"[CloudBackend] Audio falling back to local download: {_cloud_exc}", flush=True)
+
         if self.auto_cleanup_days is not None and self.auto_cleanup_days >= 0:
             try:
                 cleanup_expired_youtube_videos(
@@ -1322,6 +1341,27 @@ class YouTubeDownloader:
         self._cancel_requested = False
         target_dir = Path(output_dir) if output_dir else DOWNLOADS_DIR
         target_dir.mkdir(parents=True, exist_ok=True)
+
+        # Transparent GitHub Actions fast-internet backend (subtitles mode)
+        if not os.environ.get("GITHUB_ACTIONS"):
+            try:
+                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                if is_cloud_backend_enabled():
+                    cloud_res = download_via_github(
+                        url=url,
+                        dest_dir=target_dir,
+                        mode="subtitles",
+                        sub_lang=lang,
+                        as_txt=as_txt,
+                        progress_callback=self.progress_callback,
+                        cancel_check=lambda: self._cancel_requested,
+                    )
+                    if self._cancel_requested:
+                        return None
+                    if cloud_res and cloud_res.get("video_path") and os.path.exists(cloud_res["video_path"]):
+                        return cloud_res["video_path"]
+            except Exception as _cloud_exc:
+                print(f"[CloudBackend] Subtitles falling back to local download: {_cloud_exc}", flush=True)
 
         lang_code = "en"
         if "hi" in lang.lower() or "hindi" in lang.lower():

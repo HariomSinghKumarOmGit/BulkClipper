@@ -7,16 +7,31 @@ on:
         description: "YouTube URL to download on GitHub internet"
         required: true
         type: string
+      mode:
+        description: "Download mode: video, audio, or subtitles"
+        required: false
+        type: string
+        default: "video"
       quality:
         description: "Quality (best, 1080p, 720p)"
         required: false
         type: string
         default: "best"
       extract_captions:
-        description: "Extract captions/subtitles"
+        description: "Extract captions/subtitles (video mode)"
         required: false
         type: boolean
         default: true
+      sub_lang:
+        description: "Subtitle language (subtitles mode)"
+        required: false
+        type: string
+        default: "en"
+      as_txt:
+        description: "Save transcript as plain TXT instead of SRT (subtitles mode)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +39,7 @@ permissions:
 
 jobs:
   download:
-    name: Download Video on GitHub Internet
+    name: Download Media on GitHub Internet
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -56,12 +71,15 @@ jobs:
             chmod 600 cookies.txt
           fi
 
-      - name: Download video using MyCliper yt_downloader
+      - name: Download via MyCliper yt_downloader
         env:
           GITHUB_ACTIONS: "true"
           VIDEO_URL: ${{ inputs.video_url }}
+          MODE: ${{ inputs.mode }}
           QUALITY: ${{ inputs.quality }}
           EXTRACT_CAPTIONS: ${{ inputs.extract_captions }}
+          SUB_LANG: ${{ inputs.sub_lang }}
+          AS_TXT: ${{ inputs.as_txt }}
         run: |
           mkdir -p cloud_dl
           python3 - <<'PY'
@@ -71,15 +89,28 @@ jobs:
 
           out_dir = Path("cloud_dl")
           dl = YouTubeDownloader(output_dir=out_dir, auto_cleanup_days=-1)
-          extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
-          path = dl.download(
-              os.environ["VIDEO_URL"].strip(),
-              quality=os.environ.get("QUALITY", "best"),
-              extract_captions=extract_cap,
-          )
+          url = os.environ["VIDEO_URL"].strip()
+          mode = os.environ.get("MODE", "video").strip().lower() or "video"
+
+          if mode == "audio":
+              path = dl.download_audio(url, output_dir=out_dir)
+          elif mode == "subtitles":
+              as_txt = os.environ.get("AS_TXT", "false").lower() == "true"
+              sub_lang = os.environ.get("SUB_LANG", "en").strip() or "en"
+              path = dl.download_subtitles(url, lang=sub_lang, as_txt=as_txt, output_dir=out_dir)
+          else:
+              extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
+              path = dl.download(
+                  url,
+                  quality=os.environ.get("QUALITY", "best"),
+                  extract_captions=extract_cap,
+              )
+
           if not path or not os.path.exists(path):
-              raise SystemExit("Cloud download failed.")
+              raise SystemExit(f"Cloud download failed (mode={mode}).")
+
           meta = {
+              "mode": mode,
               "video_file": Path(path).name,
               "caption_file": Path(dl.caption_filepath).name if dl.caption_filepath and os.path.exists(dl.caption_filepath) else "",
               "thumbnail_file": Path(dl.thumbnail_filepath).name if dl.thumbnail_filepath and os.path.exists(dl.thumbnail_filepath) else "",
@@ -94,7 +125,7 @@ jobs:
         if: always()
         run: rm -f cookies.txt
 
-      - name: Upload downloaded video artifact
+      - name: Upload downloaded artifact
         uses: actions/upload-artifact@v4
         with:
           name: mycliper-download
