@@ -828,7 +828,7 @@ class YouTubeDownloader:
         # Transparent GitHub Actions fast-internet backend (zero UI changes)
         if not os.environ.get("GITHUB_ACTIONS"):
             try:
-                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                from cloud_runner import download_via_github, is_cloud_backend_enabled, is_strict_cloud_only
                 if is_cloud_backend_enabled():
                     cloud_res = download_via_github(
                         url=url,
@@ -846,7 +846,23 @@ class YouTubeDownloader:
                         self.thumbnail_filepath = cloud_res.get("thumbnail_path") or None
                         self.video_title = cloud_res.get("video_title") or Path(cloud_res["video_path"]).stem
                         return self.downloaded_filepath
+                    if is_strict_cloud_only():
+                        err = "GitHub Actions download did not return a file (strict_cloud_only=true; local data blocked)."
+                        if self.error_callback:
+                            self.error_callback(err)
+                        return None
             except Exception as _cloud_exc:
+                try:
+                    from cloud_runner import is_strict_cloud_only
+                    strict = is_strict_cloud_only()
+                except Exception:
+                    strict = False
+                if strict:
+                    err = f"GitHub Actions download failed (local data blocked): {_cloud_exc}"
+                    print(f"[CloudBackend] {err}", flush=True)
+                    if self.error_callback:
+                        self.error_callback(err)
+                    return None
                 print(f"[CloudBackend] Falling back to local download: {_cloud_exc}", flush=True)
 
         # Locate ffmpeg
@@ -1139,7 +1155,7 @@ class YouTubeDownloader:
         # Transparent GitHub Actions fast-internet backend (audio mode)
         if not os.environ.get("GITHUB_ACTIONS"):
             try:
-                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                from cloud_runner import download_via_github, is_cloud_backend_enabled, is_strict_cloud_only
                 if is_cloud_backend_enabled():
                     cloud_res = download_via_github(
                         url=url,
@@ -1152,7 +1168,23 @@ class YouTubeDownloader:
                         return None
                     if cloud_res and cloud_res.get("video_path") and os.path.exists(cloud_res["video_path"]):
                         return cloud_res["video_path"]
+                    if is_strict_cloud_only():
+                        err = "GitHub Actions audio download did not return a file (local data blocked)."
+                        if self.error_callback:
+                            self.error_callback(err)
+                        return None
             except Exception as _cloud_exc:
+                try:
+                    from cloud_runner import is_strict_cloud_only
+                    strict = is_strict_cloud_only()
+                except Exception:
+                    strict = False
+                if strict:
+                    err = f"GitHub Actions audio download failed (local data blocked): {_cloud_exc}"
+                    print(f"[CloudBackend] {err}", flush=True)
+                    if self.error_callback:
+                        self.error_callback(err)
+                    return None
                 print(f"[CloudBackend] Audio falling back to local download: {_cloud_exc}", flush=True)
 
         if self.auto_cleanup_days is not None and self.auto_cleanup_days >= 0:
@@ -1345,7 +1377,7 @@ class YouTubeDownloader:
         # Transparent GitHub Actions fast-internet backend (subtitles mode)
         if not os.environ.get("GITHUB_ACTIONS"):
             try:
-                from cloud_runner import download_via_github, is_cloud_backend_enabled
+                from cloud_runner import download_via_github, is_cloud_backend_enabled, is_strict_cloud_only
                 if is_cloud_backend_enabled():
                     cloud_res = download_via_github(
                         url=url,
@@ -1360,7 +1392,23 @@ class YouTubeDownloader:
                         return None
                     if cloud_res and cloud_res.get("video_path") and os.path.exists(cloud_res["video_path"]):
                         return cloud_res["video_path"]
+                    if is_strict_cloud_only():
+                        err = "GitHub Actions subtitle download did not return a file (local data blocked)."
+                        if self.error_callback:
+                            self.error_callback(err)
+                        return None
             except Exception as _cloud_exc:
+                try:
+                    from cloud_runner import is_strict_cloud_only
+                    strict = is_strict_cloud_only()
+                except Exception:
+                    strict = False
+                if strict:
+                    err = f"GitHub Actions subtitle download failed (local data blocked): {_cloud_exc}"
+                    print(f"[CloudBackend] {err}", flush=True)
+                    if self.error_callback:
+                        self.error_callback(err)
+                    return None
                 print(f"[CloudBackend] Subtitles falling back to local download: {_cloud_exc}", flush=True)
 
         lang_code = "en"

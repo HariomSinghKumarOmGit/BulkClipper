@@ -57,10 +57,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
 
-      - name: Install Python dependencies
+      - name: Install Python dependencies (latest yt-dlp)
         run: |
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q -r requirements.txt
+          python3 -m pip install -q --upgrade "yt-dlp[default]" curl-cffi
 
       - name: Restore YouTube sign-in cookies (auto-login)
         env:
@@ -69,6 +70,17 @@ jobs:
           if [ -n "$YT_COOKIES_TXT" ]; then
             printf '%s\n' "$YT_COOKIES_TXT" > cookies.txt
             chmod 600 cookies.txt
+            python3 - <<'PY'
+            from pathlib import Path
+            lines = Path("cookies.txt").read_text(encoding="utf-8", errors="ignore").splitlines()
+            rows = [l.split("\t") for l in lines if l and not l.startswith("#") and "\t" in l]
+            yt_names = sorted({r[5] for r in rows if len(r) >= 7 and "youtube.com" in r[0]})
+            g_names = sorted({r[5] for r in rows if len(r) >= 7 and "google.com" in r[0]})
+            print(f"cookies.txt restored: {len(rows)} entries | youtube={len(yt_names)} | google={len(g_names)}")
+            print("yt auth keys present:", [k for k in ("LOGIN_INFO", "SAPISID", "SID", "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PSIDTS", "__Secure-3PSIDTS") if k in yt_names])
+            PY
+          else
+            echo "::warning::YT_COOKIES_TXT secret is not set!"
           fi
 
       - name: Download via MyCliper yt_downloader
@@ -83,31 +95,67 @@ jobs:
         run: |
           mkdir -p cloud_dl
           python3 - <<'PY'
-          import json, os
+          import json, os, shutil, subprocess, sys
           from pathlib import Path
+          import yt_dlp
           from yt_downloader import YouTubeDownloader
 
+          print("yt-dlp version:", yt_dlp.version.__version__, "| node:", shutil.which("node"))
           out_dir = Path("cloud_dl")
-          dl = YouTubeDownloader(output_dir=out_dir, auto_cleanup_days=-1)
           url = os.environ["VIDEO_URL"].strip()
           mode = os.environ.get("MODE", "video").strip().lower() or "video"
+          quality = os.environ.get("QUALITY", "best").strip() or "best"
+          extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
+          sub_lang = os.environ.get("SUB_LANG", "en").strip() or "en"
+          as_txt = os.environ.get("AS_TXT", "false").lower() == "true"
 
+          dl = YouTubeDownloader(output_dir=out_dir, auto_cleanup_days=-1)
+          path = None
           if mode == "audio":
               path = dl.download_audio(url, output_dir=out_dir)
           elif mode == "subtitles":
-              as_txt = os.environ.get("AS_TXT", "false").lower() == "true"
-              sub_lang = os.environ.get("SUB_LANG", "en").strip() or "en"
               path = dl.download_subtitles(url, lang=sub_lang, as_txt=as_txt, output_dir=out_dir)
           else:
-              extract_cap = os.environ.get("EXTRACT_CAPTIONS", "true").lower() == "true"
-              path = dl.download(
-                  url,
-                  quality=os.environ.get("QUALITY", "best"),
-                  extract_captions=extract_cap,
+              path = dl.download(url, quality=quality, extract_captions=extract_cap)
+
+          # Fallback: try direct yt-dlp CLI with alternate YouTube player clients + cookies
+          if not path or not os.path.exists(path):
+              print(f"Primary MyCliper download failed (mode={mode}); trying alternate player clients...", flush=True)
+              fmt = "bestvideo[height<=1080]+bestaudio/best" if "1080" in quality else (
+                  "bestvideo[height<=720]+bestaudio/best" if "720" in quality else "bestvideo+bestaudio/best"
               )
+              cookie_args = ["--cookies", "cookies.txt"] if Path("cookies.txt").exists() else []
+              clients_list = ["tv,web_safari", "mweb,tv", "android_vr,ios", "web_embedded,tv"]
+              for clients in clients_list:
+                  cmd = [
+                      sys.executable, "-m", "yt_dlp",
+                      "--no-warnings",
+                      "--extractor-args", f"youtube:player_client={clients}",
+                      "--js-runtimes", "node",
+                      "--remote-components", "ejs:github",
+                      "--merge-output-format", "mp4",
+                      "-o", str(out_dir / "%(title)s.%(ext)s"),
+                  ]
+                  if mode == "audio":
+                      cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
+                  elif mode == "subtitles":
+                      cmd += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", f"{sub_lang}.*,{sub_lang},en.*,en", "--convert-subs", "srt"]
+                  else:
+                      cmd += ["-f", fmt]
+                      if extract_cap:
+                          cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "en.*,hi.*,en,hi", "--convert-subs", "srt"]
+                  cmd += cookie_args + [url]
+                  print(f"Trying player_client={clients}...", flush=True)
+                  r = subprocess.run(cmd, check=False)
+                  if r.returncode == 0:
+                      exts = (".mp3",) if mode == "audio" else ((".srt", ".txt", ".vtt") if mode == "subtitles" else (".mp4", ".mkv", ".webm"))
+                      cands = sorted([f for f in out_dir.iterdir() if f.is_file() and f.suffix.lower() in exts], key=lambda f: f.stat().st_mtime, reverse=True)
+                      if cands:
+                          path = str(cands[0])
+                          break
 
           if not path or not os.path.exists(path):
-              raise SystemExit(f"Cloud download failed (mode={mode}).")
+              raise SystemExit(f"Cloud download failed (mode={mode}). YouTube may have blocked this datacenter IP or cookies.txt needs a fresh YouTube login.")
 
           meta = {
               "mode": mode,

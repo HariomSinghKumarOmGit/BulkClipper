@@ -330,6 +330,13 @@ def is_cloud_backend_enabled() -> bool:
     return bool(cfg.get("use_cloud_backend", False) and token)
 
 
+def is_strict_cloud_only() -> bool:
+    if os.environ.get("GITHUB_ACTIONS"):
+        return False
+    cfg = load_cloud_config()
+    return bool(cfg.get("strict_cloud_only", False))
+
+
 def download_via_github(
     url: str,
     dest_dir: Path,
