@@ -251,6 +251,19 @@ def ensure_token(cfg: Dict[str, Any]) -> str:
     return ""
 
 
+def _has_youtube_login_info(cookies_path: Path) -> bool:
+    try:
+        for line in cookies_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line or line.startswith("#") or "\t" not in line:
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7 and "youtube.com" in parts[0] and parts[5] == "LOGIN_INFO":
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def sync_cookies_to_github(
     cfg: Optional[Dict[str, Any]] = None,
     force: bool = False,
@@ -259,12 +272,24 @@ def sync_cookies_to_github(
     """
     Automatically encrypts local `cookies.txt` and updates the GitHub Actions
     repository secret via the official GitHub Secrets API whenever the file changes.
+    If `cookies.txt` is missing YouTube `LOGIN_INFO` (e.g. stripped by yt-dlp),
+    automatically re-exports full authenticated cookies from `.yt_chrome_profile` first.
     Returns True if synced (or already up-to-date), False if skipped/failed.
     """
     if os.environ.get("GITHUB_ACTIONS"):
         return False
 
     cookies_path = BASE_DIR / "cookies.txt"
+    if (not cookies_path.exists() or cookies_path.stat().st_size == 0 or not _has_youtube_login_info(cookies_path)):
+        try:
+            from yt_downloader import YT_CHROME_PROFILE_DIR, export_youtube_cookies_from_profile
+            if YT_CHROME_PROFILE_DIR.exists():
+                ok, cnt, _ = export_youtube_cookies_from_profile(dest_file=cookies_path)
+                if ok and cnt > 0:
+                    print(f"[CloudRunner] Restored full YouTube cookies ({cnt}) from Chrome profile.", flush=True)
+        except Exception as exc:
+            print(f"[CloudRunner] Chrome cookie restore warning: {exc}", flush=True)
+
     if not cookies_path.exists() or cookies_path.stat().st_size == 0:
         return False
 
