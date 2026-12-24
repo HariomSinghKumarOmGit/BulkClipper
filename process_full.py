@@ -399,6 +399,24 @@ CAPTION_STYLES: Dict[str, Dict[str, Any]] = {
 }
 
 
+def normalize_font_for_platform(font_name: str) -> str:
+    """
+    Maps macOS-only system fonts to crisp equivalents on Linux (e.g., GitHub Actions Ubuntu),
+    preserving full Devanagari (Hindi) and Latin (English) rendering.
+    """
+    fn = (font_name or "Kohinoor Devanagari").strip()
+    if sys.platform != "linux":
+        return fn
+    low = fn.lower()
+    if any(k in low for k in ("kohinoor", "devanagari", "mangal", "lohit", "noto sans devanagari")):
+        return "Noto Sans Devanagari"
+    if any(k in low for k in ("helvetica", "sf pro", "san francisco", "avenir", "inter")):
+        return "Noto Sans"
+    if any(k in low for k in ("arial", "verdana", "roboto")):
+        return "Noto Sans"
+    return fn
+
+
 def build_ass_style(
     style_name: Optional[str] = "✨ Soothe White Light (Soft Clean Glow)",
     font_name: str = "Kohinoor Devanagari",
@@ -414,6 +432,7 @@ def build_ass_style(
     alignment: int = 2
 ) -> str:
     """Builds an ASS force_style string based on caption style preset and custom border/font."""
+    font_name = normalize_font_for_platform(font_name)
     chosen_style = None
     if style_name:
         for k, v in CAPTION_STYLES.items():

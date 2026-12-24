@@ -2978,6 +2978,39 @@ class StudioClipperApp(ctk.CTk):
         )
         self.yt_cleanup_status_lbl.pack(side="left", padx=(8, 0))
 
+        cloud_btn_row = ctk.CTkFrame(self.yt_tools_card, fg_color="transparent")
+        cloud_btn_row.pack(fill="x", padx=12, pady=(0, 10))
+
+        self.btn_push_template_gh = ctk.CTkButton(
+            cloud_btn_row,
+            text="☁️ Push Template → GitHub",
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            command=self._push_template_to_github
+        )
+        self.btn_push_template_gh.pack(side="left", padx=(0, 8))
+
+        self.btn_sync_cookies_gh = ctk.CTkButton(
+            cloud_btn_row,
+            text="🔄 Push Cookies → GitHub",
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            command=self._push_cookies_to_github
+        )
+        self.btn_sync_cookies_gh.pack(side="left", padx=(0, 8))
+
+        self.gh_sync_status_lbl = ctk.CTkLabel(
+            cloud_btn_row,
+            text="",
+            font=ctk.CTkFont(size=10),
+            text_color="#38bdf8"
+        )
+        self.gh_sync_status_lbl.pack(side="left")
+
     # -----------------------------------------------------------------
     # YOUTUBE ACTIONS & WORKFLOW INTEGRATION
     # -----------------------------------------------------------------
@@ -3060,6 +3093,86 @@ class StudioClipperApp(ctk.CTk):
         if hasattr(self, "youtube_config"):
             self.youtube_config["cookies_file"] = str(dest)
             self._save_persistent_config()
+        # Automatically sync refreshed cookies.txt -> GitHub secret in background
+        self._push_cookies_to_github(silent=True)
+
+    def _push_cookies_to_github(self, silent: bool = False):
+        """Force-sync local cookies.txt to GitHub Actions secret YT_COOKIES_TXT."""
+        if not silent and hasattr(self, "btn_sync_cookies_gh"):
+            self.btn_sync_cookies_gh.configure(state="disabled", text="⏳ Syncing Cookies...")
+        if hasattr(self, "gh_sync_status_lbl"):
+            self.gh_sync_status_lbl.configure(text="Syncing YT cookies → GitHub...", text_color="#38bdf8")
+
+        def _worker():
+            ok = False
+            err_msg = ""
+            try:
+                from cloud_runner import sync_cookies_to_github
+                ok = sync_cookies_to_github(force=not silent)
+            except Exception as exc:
+                err_msg = str(exc)
+
+            def _done():
+                if hasattr(self, "btn_sync_cookies_gh"):
+                    self.btn_sync_cookies_gh.configure(state="normal", text="🔄 Push Cookies → GitHub")
+                if hasattr(self, "gh_sync_status_lbl"):
+                    if ok:
+                        self.gh_sync_status_lbl.configure(text="✅ YT cookies synced to GitHub!", text_color="#4ade80")
+                    else:
+                        self.gh_sync_status_lbl.configure(
+                            text=f"⚠️ Cookie sync failed{(': ' + err_msg[:40]) if err_msg else ''}",
+                            text_color="#f59e0b"
+                        )
+                if not silent:
+                    if ok:
+                        messagebox.showinfo("Cookies Synced", "Local YouTube cookies.txt synced securely to GitHub secret YT_COOKIES_TXT!")
+                    else:
+                        messagebox.showwarning(
+                            "Cookie Sync Warning",
+                            f"Could not sync cookies.txt to GitHub secret.\nMake sure you are logged in to YouTube and have a valid token in .github_cloud_config.json.\n{err_msg}"
+                        )
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _push_template_to_github(self):
+        """Save local template settings & push portable cloud_clipper_config.json (+ BG music) to GitHub."""
+        self._save_persistent_config()
+        if hasattr(self, "btn_push_template_gh"):
+            self.btn_push_template_gh.configure(state="disabled", text="⏳ Pushing Template...")
+        if hasattr(self, "gh_sync_status_lbl"):
+            self.gh_sync_status_lbl.configure(text="Bundling & pushing template → GitHub...", text_color="#38bdf8")
+
+        def _worker():
+            try:
+                from cloud_runner import push_template_to_github
+                ok, msg = push_template_to_github()
+            except Exception as exc:
+                ok, msg = False, str(exc)
+
+            def _done():
+                if hasattr(self, "btn_push_template_gh"):
+                    self.btn_push_template_gh.configure(state="normal", text="☁️ Push Template → GitHub")
+                if hasattr(self, "gh_sync_status_lbl"):
+                    self.gh_sync_status_lbl.configure(
+                        text=("✅ " if ok else "⚠️ ") + msg[:70],
+                        text_color="#4ade80" if ok else "#f59e0b"
+                    )
+                if ok:
+                    messagebox.showinfo("Template Pushed to GitHub", msg)
+                else:
+                    messagebox.showwarning("Push Template Failed", msg)
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _login_to_youtube(self):
         """Opens Chrome directly to YouTube Sign-In and saves authenticated cookies to cookies.txt."""

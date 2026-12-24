@@ -130,11 +130,11 @@ jobs:
                   if mode == "audio":
                       cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
                   elif mode == "subtitles":
-                      cmd += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", f"{sub_lang}.*,{sub_lang},en.*,en", "--convert-subs", "srt"]
+                      cmd += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "hi-orig,hi,hi-IN,en-orig,en,en-IN,en-US,en-GB", "--convert-subs", "srt"]
                   else:
                       cmd += ["-f", fmt]
                       if extract_cap:
-                          cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "en.*,hi.*,en,hi", "--convert-subs", "srt"]
+                          cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "hi-orig,hi,hi-IN,en-orig,en,en-IN,en-US,en-GB", "--convert-subs", "srt"]
                   cmd += cookie_args + [url]
                   print(f"Trying player_client={clients}...", flush=True)
                   r = subprocess.run(cmd, check=False)

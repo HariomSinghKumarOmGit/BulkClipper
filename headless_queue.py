@@ -107,11 +107,32 @@ def _mark_channel_item_status(channel_id: Optional[str], url: str, status: str) 
         print(f"[HeadlessQueue] Status update warning: {exc}", flush=True)
 
 
+def _resolve_portable_asset(raw_path: Any) -> str:
+    """Resolve absolute or BASE_DIR-relative asset paths (e.g. cloud_assets/bg_music.mp3)."""
+    p_str = str(raw_path or "").strip()
+    if not p_str:
+        return ""
+    p = Path(p_str).expanduser()
+    if p.exists():
+        return str(p)
+    if not p.is_absolute():
+        rel = BASE_DIR / p
+        if rel.exists():
+            return str(rel)
+    return ""
+
+
 def run_headless_queue(
     channel_id: Optional[str] = None,
     output_override: Optional[str] = None,
     force: bool = False,
+    no_whisper: bool = False,
+    max_height: int = 1080,
 ) -> int:
+    in_gh_actions = str(os.environ.get("GITHUB_ACTIONS", "")).lower() == "true"
+    if in_gh_actions and not no_whisper:
+        no_whisper = True
+
     cfg = load_saved_config()
     _, q = _load_channel_queue_doc(channel_id)
 
@@ -137,11 +158,11 @@ def run_headless_queue(
     noise_int = str(yt_cfg.get("noise_intensity", "Medium"))
     auto_delete_days = float(yt_cfg.get("auto_delete_after_days", DEFAULT_EXPIRY_DAYS))
 
-    music_path = str(music_cfg.get("path", "") or "").strip()
+    music_path = _resolve_portable_asset(music_cfg.get("path", ""))
     use_music = bool(music_cfg.get("enabled", True) and music_path and os.path.exists(music_path))
     music_vol = float(music_cfg.get("volume", 0.12))
 
-    audio_path = str(audio_cfg.get("path", "") or "").strip()
+    audio_path = _resolve_portable_asset(audio_cfg.get("path", ""))
     use_audio = bool(audio_cfg.get("enabled", True) and audio_path and os.path.exists(audio_path))
     video_vol = float(audio_cfg.get("video_volume", 1.0))
     video_speed = float(audio_cfg.get("video_speed", 1.0))
@@ -181,7 +202,9 @@ def run_headless_queue(
         video_title = str(it.get("title") or f"video_{idx_vid}")
         last_err = ""
 
-        for attempt in range(1, 11):
+        dl_quality = "720p" if (0 < max_height <= 720) else ("1080p" if max_height > 0 else "best")
+        max_dl_attempts = 3 if in_gh_actions else 10
+        for attempt in range(1, max_dl_attempts + 1):
             dl_err = {"msg": ""}
 
             def _on_err(msg: str) -> None:
@@ -190,18 +213,19 @@ def run_headless_queue(
             downloader = YouTubeDownloader(
                 output_dir=DOWNLOADS_DIR,
                 error_callback=_on_err,
-                auto_cleanup_days=auto_delete_days,
+                auto_cleanup_days=(-1 if in_gh_actions else auto_delete_days),
             )
-            video_path = downloader.download(url, quality="best", extract_captions=auto_cap)
+            video_path = downloader.download(url, quality=dl_quality, extract_captions=auto_cap)
             if video_path and os.path.exists(video_path):
                 video_title = downloader.video_title or Path(video_path).stem
                 caption_path = downloader.caption_filepath
                 thumb_path = downloader.thumbnail_filepath
                 break
             last_err = dl_err["msg"] or "Download failed"
-            if is_network_error(last_err) and attempt < 10:
-                print(f"[HeadlessQueue] Network error ({last_err[:80]}), retrying in 25s ({attempt}/10)...", flush=True)
-                time.sleep(25)
+            if is_network_error(last_err) and attempt < max_dl_attempts:
+                wait_s = 10 if in_gh_actions else 25
+                print(f"[HeadlessQueue] Network error ({last_err[:80]}), retrying in {wait_s}s ({attempt}/{max_dl_attempts})...", flush=True)
+                time.sleep(wait_s)
                 continue
             break
 
@@ -226,6 +250,8 @@ def run_headless_queue(
                 )
                 if matched_srt and os.path.exists(matched_srt):
                     srt_for_video = matched_srt
+                elif no_whisper:
+                    print(f"[HeadlessQueue] No Hindi/English YouTube SRT found for {Path(video_path).name}; skipping Whisper (--no-whisper).", flush=True)
                 else:
                     auto_srt = str(Path(video_path).with_suffix(".srt"))
                     print(f"[HeadlessQueue] Generating Whisper captions for {Path(video_path).name}...", flush=True)
@@ -347,11 +373,15 @@ def main() -> None:
     parser.add_argument("--channel", type=str, default="", help="Channel ID in channel_queues.json")
     parser.add_argument("--output", type=str, default="", help="Optional output folder override")
     parser.add_argument("--force", action="store_true", help="Re-clip items even if already marked clipped")
+    parser.add_argument("--no-whisper", action="store_true", help="Use only YouTube Hindi/English SRT captions (skip Whisper)")
+    parser.add_argument("--max-height", type=int, default=1080, help="Max download resolution height (e.g. 1080, 720, or 0 for best)")
     args = parser.parse_args()
     rc = run_headless_queue(
         channel_id=args.channel or None,
         output_override=args.output or None,
         force=args.force,
+        no_whisper=args.no_whisper,
+        max_height=args.max_height,
     )
     sys.exit(rc)
 

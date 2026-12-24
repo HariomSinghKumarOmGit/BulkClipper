@@ -12,19 +12,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import copy
 import fcntl
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 import zipfile
 from pathlib import Path
@@ -428,15 +433,28 @@ def trigger_workflow(
     video_url: str = "",
     timestamps: str = "",
     force: bool = False,
+    video_title: str = "",
+    subfolder_per_video: bool = False,
+    channel_id: str = "",
+    job_id: str = "",
+    max_height: int = 1080,
+    no_whisper: bool = True,
 ) -> None:
     url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches"
+    inputs: Dict[str, Any] = {
+        "video_url": video_url,
+        "video_title": video_title[:180],
+        "timestamps": timestamps,
+        "subfolder_per_video": bool(subfolder_per_video),
+        "channel_id": channel_id,
+        "job_id": job_id,
+        "max_height": str(max_height if max_height > 0 else 1080),
+        "no_whisper": bool(no_whisper),
+        "force": bool(force),
+    }
     payload = {
         "ref": ref,
-        "inputs": {
-            "video_url": video_url,
-            "timestamps": timestamps,
-            "force": bool(force),
-        },
+        "inputs": inputs,
     }
     _gh_request(url, token, method="POST", body=payload)
 
@@ -506,19 +524,37 @@ def _normalize_quality_max_1080(quality: str) -> str:
     return "720p" if "720" in q else "1080p"
 
 
-def download_and_extract_artifact(repo: str, run_id: int, token: str, dest_dir: Path) -> int:
+def download_and_extract_artifact(
+    repo: str,
+    run_id: int,
+    token: str,
+    dest_dir: Path,
+    artifact_name: Optional[str] = None,
+) -> int:
     url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
     data = json.loads(_gh_request(url, token).decode("utf-8"))
-    artifacts = data.get("artifacts", [])
-    target = next((a for a in artifacts if a.get("name") == ARTIFACT_NAME and not a.get("expired")), None)
+    artifacts = [a for a in data.get("artifacts", []) if not a.get("expired")]
+    target = None
+    if artifact_name:
+        target = next((a for a in artifacts if a.get("name") == artifact_name), None)
     if not target:
-        print(f"[CloudRunner] No '{ARTIFACT_NAME}' artifact found for run #{run_id}.")
+        target = next(
+            (
+                a
+                for a in artifacts
+                if a.get("name") == ARTIFACT_NAME or str(a.get("name", "")).startswith(f"{ARTIFACT_NAME}-")
+            ),
+            None,
+        )
+    if not target:
+        print(f"[CloudRunner] No '{artifact_name or ARTIFACT_NAME}' artifact found for run #{run_id}.")
         return 0
 
+    found_name = str(target.get("name") or ARTIFACT_NAME)
     dl_url = target["archive_download_url"]
     expected_bytes = int(target.get("size_in_bytes", 0) or 0)
     size_mb = expected_bytes / (1024 * 1024)
-    print(f"[CloudRunner] Downloading '{ARTIFACT_NAME}' ({size_mb:.1f} MB)...")
+    print(f"[CloudRunner] Downloading '{found_name}' ({size_mb:.1f} MB)...")
 
     tmp_zip = dest_dir / f".cloud_clips_{run_id}.zip"
     last_print = 0.0
@@ -537,21 +573,31 @@ def download_and_extract_artifact(repo: str, run_id: int, token: str, dest_dir: 
             flush=True,
         )
 
-    try:
-        ok = _download_artifact_zip_to_disk(
-            dl_url,
-            token,
-            tmp_zip,
-            expected_size=expected_bytes,
-            on_progress=_cli_prog,
-        )
-        if not ok:
-            return 0
-        extracted = _extract_zip_from_disk(tmp_zip, dest_dir, verbose=True)
-    finally:
-        tmp_zip.unlink(missing_ok=True)
+    ok = _download_artifact_zip_to_disk(
+        dl_url,
+        token,
+        tmp_zip,
+        expected_size=expected_bytes,
+        on_progress=_cli_prog,
+    )
+    if not ok:
         tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
+        return 0
 
+    try:
+        extracted = _extract_zip_from_disk(tmp_zip, dest_dir, verbose=True)
+    except Exception as unzip_exc:
+        # Keep ZIP on disk if extraction fails so downloaded clips are never lost!
+        print(
+            f"[CloudRunner] ERROR unzipping '{tmp_zip}': {unzip_exc}\n"
+            f"[CloudRunner] Keeping ZIP file on disk so you can inspect or re-extract manually.",
+            flush=True,
+        )
+        raise
+
+    # Unzip succeeded cleanly -> remove local ZIP and delete GitHub artifact
+    tmp_zip.unlink(missing_ok=True)
+    tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
     print(f"[CloudRunner] Auto-unzipped {extracted} file(s) into: {dest_dir}")
     if extracted > 0 and target.get("id"):
         _delete_artifact(repo, int(target["id"]), token)
@@ -672,6 +718,430 @@ def sync_cookies_to_github(
     except Exception as exc:
         print(f"[CloudRunner] Cookie sync warning: {exc}", flush=True)
         return False
+
+
+def is_cloud_clipper_enabled() -> bool:
+    """True when AutoHub/pipeline clipping should run on GitHub Actions instead of local CPU."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        return False
+    cfg = load_cloud_config()
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or str(cfg.get("github_token", "")).strip()
+    return bool(cfg.get("use_cloud_clipper", True) and token)
+
+
+CLOUD_CONFIG_PATH = BASE_DIR / "cloud_clipper_config.json"
+CLOUD_ASSETS_DIR = BASE_DIR / "cloud_assets"
+_YT_BOT_KEYWORDS = (
+    "sign in to confirm",
+    "not a bot",
+    "cookies",
+    "bot detection",
+    "datacenter ip",
+    "http error 429",
+    "too many requests",
+    "login_info",
+    "age-restricted",
+    "members-only",
+)
+
+
+def _bundle_portable_asset(raw_path: str, prefix: str) -> str:
+    """Copy a local music/audio file into cloud_assets/ and return its relative path."""
+    p_str = str(raw_path or "").strip()
+    if not p_str:
+        return ""
+    if p_str.startswith("cloud_assets/"):
+        return p_str if (BASE_DIR / p_str).exists() else ""
+    src = Path(p_str).expanduser()
+    if not src.exists() or not src.is_file():
+        return ""
+    CLOUD_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    size_mb = src.stat().st_size / (1024 * 1024)
+    if size_mb > 25.0:
+        raise ValueError(f"Asset '{src.name}' is {size_mb:.1f} MB (max 25 MB for git bundling).")
+    safe_ext = src.suffix.lower() or ".mp3"
+    dest_name = f"{prefix}{safe_ext}"
+    dest = CLOUD_ASSETS_DIR / dest_name
+    for old in CLOUD_ASSETS_DIR.glob(f"{prefix}.*"):
+        if old != dest:
+            old.unlink(missing_ok=True)
+    if src.resolve() != dest.resolve():
+        shutil.copy2(str(src), str(dest))
+    return f"cloud_assets/{dest_name}"
+
+
+def export_cloud_clipper_config() -> tuple[Path, list[Path]]:
+    """
+    Create a portable `cloud_clipper_config.json` from local `clipper_config.json`:
+    - Strips macOS-specific video_path, subtitles.path, storage dirs, and cookies_file path
+    - Bundles global BG music / custom audio into `cloud_assets/` with relative paths
+    Returns (cloud_config_path, list_of_paths_to_stage).
+    """
+    src_cfg_path = BASE_DIR / "clipper_config.json"
+    if not src_cfg_path.exists():
+        raise FileNotFoundError(f"{src_cfg_path} not found. Open MyCliper and save settings first.")
+    cfg = copy.deepcopy(json.loads(src_cfg_path.read_text(encoding="utf-8")))
+
+    staged: list[Path] = [CLOUD_CONFIG_PATH]
+    for sec in ("shorts_config", "videos_config"):
+        if isinstance(cfg.get(sec), dict):
+            cfg[sec]["video_path"] = ""
+    if isinstance(cfg.get("subtitles"), dict):
+        cfg["subtitles"]["path"] = ""
+    if isinstance(cfg.get("storage"), dict):
+        cfg["storage"] = {"clips_output_dir": "", "downloads_dir": ""}
+    if isinstance(cfg.get("youtube_config"), dict):
+        cfg["youtube_config"]["cookies_file"] = ""
+        cfg["youtube_config"]["enabled"] = True
+
+    if isinstance(cfg.get("music"), dict) and cfg["music"].get("path"):
+        rel_music = _bundle_portable_asset(cfg["music"]["path"], "bg_music")
+        cfg["music"]["path"] = rel_music
+        if rel_music:
+            staged.append(BASE_DIR / rel_music)
+
+    if isinstance(cfg.get("audio"), dict) and cfg["audio"].get("path"):
+        rel_audio = _bundle_portable_asset(cfg["audio"]["path"], "custom_audio")
+        cfg["audio"]["path"] = rel_audio
+        if rel_audio:
+            staged.append(BASE_DIR / rel_audio)
+
+    tmp = CLOUD_CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, CLOUD_CONFIG_PATH)
+    return CLOUD_CONFIG_PATH, staged
+
+
+def push_template_to_github(commit_message: str = "chore: sync cloud clipper template") -> tuple[bool, str]:
+    """
+    Export portable `cloud_clipper_config.json` (+ bundled `cloud_assets/`),
+    commit & push ONLY those template files (never queue_state.json, cookies.txt, or secrets),
+    and sync `cookies.txt` -> GitHub secret `YT_COOKIES_TXT`.
+    """
+    try:
+        cfg_path, staged_files = export_cloud_clipper_config()
+    except Exception as exc:
+        return False, f"Failed to export cloud template: {exc}"
+
+    rel_paths = [str(p.relative_to(BASE_DIR)) for p in staged_files if p.exists()]
+    if not rel_paths:
+        return False, "No template files to push."
+
+    try:
+        add_cmd = ["git", "add", "--"] + rel_paths
+        res_add = subprocess.run(add_cmd, cwd=str(BASE_DIR), capture_output=True, text=True, check=False)
+        if res_add.returncode != 0:
+            return False, f"git add failed: {res_add.stderr.strip() or res_add.stdout.strip()}"
+
+        # Check whether there are staged changes specifically in our template files
+        diff_res = subprocess.run(
+            ["git", "diff", "--cached", "--quiet", "--"] + rel_paths,
+            cwd=str(BASE_DIR),
+            check=False,
+        )
+        pushed_git = False
+        if diff_res.returncode == 1:
+            res_commit = subprocess.run(
+                ["git", "commit", "-m", commit_message, "--"] + rel_paths,
+                cwd=str(BASE_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_commit.returncode != 0:
+                return False, f"git commit failed: {res_commit.stderr.strip() or res_commit.stdout.strip()}"
+            res_push = subprocess.run(
+                ["git", "push"],
+                cwd=str(BASE_DIR),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if res_push.returncode != 0:
+                return False, f"git push failed: {res_push.stderr.strip() or res_push.stdout.strip()}"
+            pushed_git = True
+
+        cookie_ok = sync_cookies_to_github(force=False)
+        parts = []
+        if pushed_git:
+            parts.append(f"Pushed {', '.join(rel_paths)} to GitHub")
+        else:
+            parts.append(f"Template ({cfg_path.name}) already up to date on GitHub")
+        if cookie_ok:
+            parts.append("YT cookies secret verified")
+        return True, " | ".join(parts)
+    except Exception as exc:
+        return False, f"Push template error: {exc}"
+
+
+def _inspect_run_failure_reason(repo: str, run_id: int, token: str) -> tuple[bool, str]:
+    """Check GitHub run jobs/logs to see if YouTube bot check / cookies caused the failure."""
+    try:
+        jobs_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs"
+        jobs_data = json.loads(_gh_request(jobs_url, token).decode("utf-8"))
+        failed_steps = []
+        for job in jobs_data.get("jobs", []):
+            for st in job.get("steps", []):
+                if st.get("conclusion") == "failure":
+                    failed_steps.append(str(st.get("name", "")))
+        summary = f"Failed step(s): {', '.join(failed_steps)}" if failed_steps else "Workflow failed"
+
+        # Try fetching raw logs ZIP (best-effort)
+        is_yt_auth = False
+        snippet = ""
+        try:
+            logs_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/logs"
+            raw_zip = _gh_request(logs_url, token, follow_redirect_no_auth=True)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                for member in zf.infolist():
+                    if not member.filename.endswith(".txt"):
+                        continue
+                    txt = zf.read(member).decode("utf-8", errors="ignore")
+                    low = txt.lower()
+                    for kw in _YT_BOT_KEYWORDS:
+                        if kw in low:
+                            is_yt_auth = True
+                            m = re.search(rf".{{0,80}}{re.escape(kw)}.{{0,120}}", txt, re.IGNORECASE)
+                            if m:
+                                snippet = m.group(0).strip()
+                            break
+                    if is_yt_auth:
+                        break
+        except Exception:
+            pass
+
+        if is_yt_auth:
+            return True, f"YouTube auth/bot block detected ({snippet or summary})"
+        return False, summary
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _run_single_cloud_video(
+    repo: str,
+    workflow: str,
+    ref: str,
+    token: str,
+    item: Dict[str, Any],
+    channel_id: str,
+    dest_dir: Path,
+    subfolder_per_video: bool,
+    max_height: int,
+    max_retries: int,
+    log_fn: Callable[[str], None],
+) -> Dict[str, Any]:
+    url = str(item.get("url", "")).strip()
+    title = str(item.get("title") or url).strip()
+    timestamps = str(item.get("timestamps", "")).strip()
+    last_err = ""
+    yt_auth_issue = False
+
+    for attempt in range(1, max_retries + 1):
+        job_id = f"{re.sub(r'[^a-zA-Z0-9_-]+', '', channel_id) or 'ch'}-{uuid.uuid4().hex[:8]}"
+        art_name = f"{ARTIFACT_NAME}-{job_id}"
+        log_fn(f"[CloudClipper] [{title[:48]}] Dispatching GitHub runner (attempt {attempt}/{max_retries}, job={job_id})...")
+
+        existing_ids: Set[int] = set()
+        try:
+            existing_ids = {int(r.get("id", 0) or 0) for r in _list_recent_runs(repo, workflow, token, per_page=30)}
+        except Exception:
+            pass
+
+        started_at = time.time()
+        try:
+            trigger_workflow(
+                repo=repo,
+                workflow=workflow,
+                ref=ref,
+                token=token,
+                video_url=url,
+                timestamps=timestamps,
+                video_title=title,
+                subfolder_per_video=subfolder_per_video,
+                channel_id=channel_id,
+                job_id=job_id,
+                max_height=max_height,
+                no_whisper=True,
+            )
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            last_err = f"Dispatch HTTP {e.code}: {err_body[:200]}"
+            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+            if attempt < max_retries:
+                time.sleep(8 * attempt)
+                continue
+            return {"ok": False, "url": url, "title": title, "extracted": 0, "error": last_err, "yt_auth_issue": False}
+
+        # Find the exact run triggered for this job_id
+        run = None
+        for _ in range(30):
+            time.sleep(3)
+            try:
+                runs = _list_recent_runs(repo, workflow, token, per_page=30)
+                matched = next(
+                    (r for r in runs if job_id in str(r.get("display_title", "") or r.get("name", ""))),
+                    None,
+                )
+                if matched and int(matched.get("id", 0) or 0) not in existing_ids:
+                    _claim_run_id(repo, workflow, int(matched["id"]))
+                    run = matched
+                    break
+                fallback = find_latest_run(repo, workflow, token, after_ts=started_at, exclude_ids=existing_ids, claim=True)
+                if fallback:
+                    run = fallback
+                    break
+            except Exception:
+                continue
+
+        if not run:
+            last_err = "Could not locate triggered GitHub Actions run."
+            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+            if attempt < max_retries:
+                time.sleep(8)
+                continue
+            return {"ok": False, "url": url, "title": title, "extracted": 0, "error": last_err, "yt_auth_issue": False}
+
+        run_id = int(run["id"])
+        html_url = run.get("html_url", f"https://github.com/{repo}/actions/runs/{run_id}")
+        log_fn(f"[CloudClipper] [{title[:48]}] Run #{run_id} started -> {html_url}")
+
+        last_status = ""
+        conclusion = ""
+        while True:
+            try:
+                info = get_run(repo, run_id, token)
+            except Exception as poll_exc:
+                log_fn(f"[CloudClipper] [{title[:48]}] Poll warning: {poll_exc}; retrying...")
+                time.sleep(10)
+                continue
+            status = str(info.get("status", ""))
+            conclusion = str(info.get("conclusion", "") or "")
+            if status != last_status:
+                log_fn(f"[CloudClipper] [{title[:48]}] Run #{run_id}: {status}" + (f" ({conclusion})" if conclusion else ""))
+                last_status = status
+            if status == "completed":
+                break
+            time.sleep(12)
+
+        try:
+            extracted = download_and_extract_artifact(repo, run_id, token, dest_dir, artifact_name=art_name)
+        except Exception as dl_exc:
+            extracted = 0
+            last_err = f"Artifact download/unzip failed: {dl_exc}"
+            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+
+        if conclusion == "success" and extracted > 0:
+            log_fn(f"[CloudClipper] [{title[:48]}] DONE! Extracted {extracted} clip file(s) -> {dest_dir}")
+            return {"ok": True, "url": url, "title": title, "extracted": extracted, "run_id": run_id, "error": "", "yt_auth_issue": False}
+
+        if extracted > 0 and conclusion != "success":
+            log_fn(f"[CloudClipper] [{title[:48]}] Partial success ({extracted} file(s), conclusion={conclusion}).")
+            return {"ok": True, "url": url, "title": title, "extracted": extracted, "run_id": run_id, "error": f"conclusion={conclusion}", "yt_auth_issue": False}
+
+        is_yt, reason = _inspect_run_failure_reason(repo, run_id, token)
+        yt_auth_issue = yt_auth_issue or is_yt
+        last_err = f"Run #{run_id} ended '{conclusion}': {reason}"
+        log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+        if is_yt:
+            log_fn(
+                "[CloudClipper] ⚠️ YOUTUBE BLOCK / COOKIE ISSUE DETECTED! "
+                "Open MyCliper and click '🔄 Push Cookies → GitHub' (or re-login to YouTube) to refresh YT_COOKIES_TXT."
+            )
+        if attempt < max_retries:
+            wait_s = 12 * attempt
+            log_fn(f"[CloudClipper] [{title[:48]}] Retrying in {wait_s}s ({attempt + 1}/{max_retries})...")
+            time.sleep(wait_s)
+
+    return {"ok": False, "url": url, "title": title, "extracted": 0, "error": last_err, "yt_auth_issue": yt_auth_issue}
+
+
+def dispatch_and_collect_cloud_videos(
+    items: list[Dict[str, Any]],
+    dest_dir: Path,
+    channel_id: str = "",
+    subfolder_per_video: bool = False,
+    max_height: Optional[int] = None,
+    max_retries: Optional[int] = None,
+    logger_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatch 1 GitHub Actions runner per video in parallel, monitor all runs,
+    stream/unzip finished clips directly into `dest_dir`, delete local ZIP ONLY on clean unzip,
+    delete GitHub artifact right after extraction, and retry failed videos up to `max_retries` (default 3).
+    """
+    log_fn = logger_fn or (lambda msg: print(msg, flush=True))
+    cfg = load_cloud_config()
+    repo = str(cfg.get("repo", DEFAULT_REPO))
+    workflow = str(cfg.get("workflow", DEFAULT_WORKFLOW))
+    ref = str(cfg.get("ref", DEFAULT_REF))
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or str(cfg.get("github_token", "")).strip()
+    if not token:
+        raise RuntimeError("No GitHub token configured in mycliper/.github_cloud_config.json or GITHUB_TOKEN env.")
+
+    eff_max_height = int(max_height if max_height is not None else cfg.get("max_height", 1080))
+    eff_retries = max(1, int(max_retries if max_retries is not None else cfg.get("max_retries", 3)))
+    dest_dir = Path(dest_dir).expanduser()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    valid_items = [
+        it for it in items
+        if str(it.get("url", "")).strip() and str(it.get("timestamps", "")).strip()
+    ]
+    if not valid_items:
+        return {"ok": True, "completed": 0, "failed": 0, "extracted_total": 0, "results": [], "yt_auth_issue": False}
+
+    # Always ensure latest local cookies.txt is synced before launching runners
+    sync_cookies_to_github(cfg)
+    log_fn(
+        f"[CloudClipper] Launching {len(valid_items)} parallel GitHub runner(s) "
+        f"(max {eff_max_height}p, no Whisper, retries={eff_retries}) -> {dest_dir}"
+    )
+
+    results: list[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=len(valid_items)) as pool:
+        futs = [
+            pool.submit(
+                _run_single_cloud_video,
+                repo=repo,
+                workflow=workflow,
+                ref=ref,
+                token=token,
+                item=it,
+                channel_id=channel_id,
+                dest_dir=dest_dir,
+                subfolder_per_video=subfolder_per_video,
+                max_height=eff_max_height,
+                max_retries=eff_retries,
+                log_fn=log_fn,
+            )
+            for it in valid_items
+        ]
+        for fut in as_completed(futs):
+            results.append(fut.result())
+
+    completed = sum(1 for r in results if r.get("ok"))
+    failed = sum(1 for r in results if not r.get("ok"))
+    extracted_total = sum(int(r.get("extracted", 0) or 0) for r in results)
+    yt_auth_issue = any(bool(r.get("yt_auth_issue")) for r in results)
+
+    log_fn(
+        f"[CloudClipper] Batch complete: {completed} succeeded, {failed} failed, "
+        f"{extracted_total} clip file(s) extracted -> {dest_dir}"
+    )
+    if yt_auth_issue:
+        log_fn(
+            "[CloudClipper] ACTION NEEDED: One or more videos hit a YouTube login/bot block. "
+            "Open MyCliper -> click 'Login to YouTube' or '🔄 Push Cookies → GitHub'!"
+        )
+    return {
+        "ok": completed > 0 or failed == 0,
+        "completed": completed,
+        "failed": failed,
+        "extracted_total": extracted_total,
+        "results": results,
+        "yt_auth_issue": yt_auth_issue,
+    }
 
 
 def is_cloud_backend_enabled() -> bool:
@@ -819,27 +1289,30 @@ def download_via_github(
         _report("downloading", pct, msg, speed=_format_speed(bps), eta=short_eta)
 
     meta: Dict[str, Any] = {}
+    completed = _download_artifact_zip_to_disk(
+        target["archive_download_url"],
+        token,
+        tmp_zip,
+        expected_size=expected_bytes,
+        on_progress=_on_zip_progress,
+        cancel_check=cancel_check,
+    )
+    if not completed:
+        tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
+        return None
+    _report("downloading", 96.0, "Auto-unzipping into downloaded_videos...")
     try:
-        completed = _download_artifact_zip_to_disk(
-            target["archive_download_url"],
-            token,
-            tmp_zip,
-            expected_size=expected_bytes,
-            on_progress=_on_zip_progress,
-            cancel_check=cancel_check,
-        )
-        if not completed:
-            return None
-        _report("downloading", 96.0, "Auto-unzipping into downloaded_videos...")
         _extract_zip_from_disk(
             tmp_zip,
             dest_dir,
             skip_names={"_cloud_meta.json"},
             on_meta=lambda m: meta.update(m),
         )
-    finally:
-        tmp_zip.unlink(missing_ok=True)
-        tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
+    except Exception:
+        # Keep ZIP on disk if unzip fails so user does not lose the download
+        raise
+    tmp_zip.unlink(missing_ok=True)
+    tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
 
     v_name = str(meta.get("video_file", "") or "")
     v_path = dest_dir / v_name if v_name else None
@@ -870,6 +1343,9 @@ def main() -> None:
     parser.add_argument("--latest-only", action="store_true", help="Only download & unzip the latest completed run")
     parser.add_argument("--open-login", action="store_true", help="Open MyCliper YouTube login browser locally to refresh cookies.txt")
     parser.add_argument("--sync-cookies", action="store_true", help="Force-sync local cookies.txt to GitHub Actions secret YT_COOKIES_TXT")
+    parser.add_argument("--push-template", action="store_true", help="Export & push portable cloud_clipper_config.json (+ cloud_assets/) to GitHub")
+    parser.add_argument("--channel", type=str, default="", help="Channel ID in yt-studio-bot/channel_queues.json (dispatches 1 runner per video)")
+    parser.add_argument("--max-retries", type=int, default=3, help="Retry attempts per failed video on GitHub")
     args = parser.parse_args()
 
     if args.open_login:
@@ -879,6 +1355,11 @@ def main() -> None:
         if ok:
             sync_cookies_to_github(force=True)
         return
+
+    if args.push_template:
+        ok, msg = push_template_to_github()
+        print(f"[CloudRunner] {msg}")
+        sys.exit(0 if ok else 1)
 
     cfg = load_cloud_config()
     repo = cfg.get("repo", DEFAULT_REPO)
@@ -894,6 +1375,32 @@ def main() -> None:
     if args.sync_cookies:
         ok = sync_cookies_to_github(cfg, force=True)
         sys.exit(0 if ok else 1)
+
+    if args.channel:
+        cq_path = BASE_DIR.parent / "costome thumbnial" / "yt-studio-bot" / "channel_queues.json"
+        if not cq_path.exists():
+            print(f"[CloudRunner] channel_queues.json not found at {cq_path}")
+            sys.exit(1)
+        doc = json.loads(cq_path.read_text(encoding="utf-8"))
+        q = doc.get("queues", {}).get(args.channel)
+        if not q:
+            print(f"[CloudRunner] Channel '{args.channel}' not found in channel_queues.json")
+            sys.exit(1)
+        pending = [
+            it for it in q.get("items", [])
+            if str(it.get("url", "")).strip()
+            and str(it.get("timestamps", "")).strip()
+            and (args.force or str(it.get("status", "ready")).lower() != "clipped")
+        ]
+        target_dir = Path(args.output or q.get("output_folder") or dest_dir).expanduser()
+        res = dispatch_and_collect_cloud_videos(
+            items=pending,
+            dest_dir=target_dir,
+            channel_id=args.channel,
+            subfolder_per_video=bool(q.get("subfolder_per_video", False)),
+            max_retries=args.max_retries,
+        )
+        sys.exit(0 if res.get("ok") else 1)
 
     if args.latest_only:
         run = find_latest_run(repo, workflow, token, after_ts=0)

@@ -1090,7 +1090,7 @@ class YouTubeDownloader:
                 "skip_download": True,
                 "writesubtitles": True,
                 "writeautomaticsub": True,
-                "subtitleslangs": ["hi-orig", "hi", "en-orig", "en", ".*orig.*"],
+                "subtitleslangs": ["hi-orig", "hi", "hi-IN", "en-orig", "en", "en-IN", "en-US", "en-GB"],
                 "subtitlesformat": "srt/vtt/best",
                 "outtmpl": sub_outtmpl,
                 "quiet": True,
@@ -1409,23 +1409,19 @@ class YouTubeDownloader:
                     return None
                 print(f"[CloudBackend] Subtitles falling back to local download: {_cloud_exc}", flush=True)
 
-        lang_code = "en"
-        if "hi" in lang.lower() or "hindi" in lang.lower():
+        lang_code = "hi"
+        low_lang = (lang or "").lower()
+        if "en" in low_lang or "english" in low_lang:
+            lang_code = "en"
+        elif "hi" in low_lang or "hindi" in low_lang or "all" in low_lang:
             lang_code = "hi"
-        elif "es" in lang.lower() or "spanish" in lang.lower():
-            lang_code = "es"
-        elif "fr" in lang.lower() or "french" in lang.lower():
-            lang_code = "fr"
-        elif "de" in lang.lower() or "german" in lang.lower():
-            lang_code = "de"
-        elif "all" in lang.lower():
-            lang_code = "all"
 
         outtmpl = str(target_dir / "%(title)s.%(ext)s")
-        if lang_code == "all":
-            sub_langs = ["hi-orig", "hi", "en-orig", "en", ".*orig.*"]
+        # Strictly prefer Hindi (Devanagari) first, then English (Roman) — never other languages.
+        if lang_code == "en":
+            sub_langs = ["en-orig", "en", "en-IN", "en-US", "en-GB", "hi-orig", "hi", "hi-IN"]
         else:
-            sub_langs = [f"{lang_code}-orig", lang_code, f"{lang_code}.*", "hi-orig", "hi", "en-orig", "en", ".*orig.*"]
+            sub_langs = ["hi-orig", "hi", "hi-IN", "en-orig", "en", "en-IN", "en-US", "en-GB"]
 
         ydl_opts: Dict[str, Any] = {
             "skip_download": True,

@@ -4,15 +4,45 @@ on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: "Optional single YouTube URL (leave blank to run queue_state.json)"
+        description: "Single YouTube URL (recommended: 1 video per runner)"
+        required: false
+        type: string
+        default: ""
+      video_title:
+        description: "Optional video title for subfolder naming"
         required: false
         type: string
         default: ""
       timestamps:
-        description: "Optional timestamps for the single URL (e.g. 0:10-0:45 My Clip)"
+        description: "Clip timestamps for video_url (HH:MM:SS - HH:MM:SS Title | TOP: Hook)"
         required: false
         type: string
         default: ""
+      subfolder_per_video:
+        description: "Create a subfolder named after the source video"
+        required: false
+        type: boolean
+        default: false
+      channel_id:
+        description: "Optional AutoHub channel identifier (metadata only)"
+        required: false
+        type: string
+        default: ""
+      job_id:
+        description: "Unique job tag so parallel video artifacts never collide"
+        required: false
+        type: string
+        default: ""
+      max_height:
+        description: "Max video download height (1080 or 720)"
+        required: false
+        type: string
+        default: "1080"
+      no_whisper:
+        description: "Skip Whisper AI and use only YouTube Hindi/English SRT captions"
+        required: false
+        type: boolean
+        default: true
       force:
         description: "Re-clip items even if already marked clipped"
         required: false
@@ -25,9 +55,9 @@ permissions:
 
 jobs:
   clip-in-cloud:
-    name: Download & Clip on GitHub Internet
+    name: "Clip (${{ inputs.channel_id || 'default' }} / ${{ inputs.job_id || 'batch' }})"
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
 
     steps:
       - name: Checkout BulkClipper
@@ -38,15 +68,17 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg & fonts
+      - name: Install FFmpeg & Hindi/English fonts
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-dejavu-core
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-lohit-deva fonts-deva fonts-dejavu-core fontconfig
+          sudo fc-cache -f >/dev/null 2>&1 || true
 
-      - name: Install Python dependencies
+      - name: Install Python dependencies (latest yt-dlp)
         run: |
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q -r requirements.txt
+          python3 -m pip install -q --upgrade "yt-dlp[default]" curl-cffi
 
       - name: Restore YouTube sign-in cookies (auto-login)
         env:
@@ -55,28 +87,37 @@ jobs:
           if [ -n "$YT_COOKIES_TXT" ]; then
             printf '%s\n' "$YT_COOKIES_TXT" > cookies.txt
             chmod 600 cookies.txt
-            echo "Restored cookies.txt from GitHub secret (auto-login ready)."
+            python3 -c 'from pathlib import Path; lines=Path("cookies.txt").read_text(encoding="utf-8",errors="ignore").splitlines(); rows=[l.split("\t") for l in lines if l and not l.startswith("#") and "\t" in l]; yt={r[5] for r in rows if len(r)>=7 and "youtube.com" in r[0]}; print(f"cookies.txt restored: {len(rows)} entries | youtube={len(yt)}"); print("yt auth keys present:", [k for k in ("LOGIN_INFO","SAPISID","SID","__Secure-1PSID","__Secure-3PSID") if k in yt])'
           else
-            echo "::warning::YT_COOKIES_TXT secret is not set. Public videos will be attempted without login; YouTube may ask to sign in."
+            echo "::warning::YT_COOKIES_TXT secret is not set. Click 'Push Cookies -> GitHub' in MyCliper if YouTube asks to sign in."
           fi
 
-      - name: Prepare queue input (optional single URL override)
+      - name: Prepare ephemeral queue input
         if: ${{ inputs.video_url != '' }}
         env:
           INPUT_URL: ${{ inputs.video_url }}
+          INPUT_TITLE: ${{ inputs.video_title }}
           INPUT_TS: ${{ inputs.timestamps }}
+          INPUT_SUBFOLDER: ${{ inputs.subfolder_per_video }}
+          INPUT_CHANNEL: ${{ inputs.channel_id }}
         run: |
           python3 - <<'PY'
           import json, os
           url = os.environ["INPUT_URL"].strip()
           ts = os.environ["INPUT_TS"].strip()
+          title = os.environ.get("INPUT_TITLE", "").strip()
+          subfolder = os.environ.get("INPUT_SUBFOLDER", "false").lower() == "true"
+          channel_id = os.environ.get("INPUT_CHANNEL", "").strip()
           if not ts:
               raise SystemExit("timestamps input is required when video_url is provided.")
           state = {
+              "active_channel_id": channel_id,
               "output_folder": "cloud_output",
+              "subfolder_per_video": subfolder,
               "items": [
                   {
                       "url": url,
+                      "title": title,
                       "timestamps": ts,
                       "status": "ready",
                   }
@@ -84,29 +125,46 @@ jobs:
           }
           with open("queue_state.json", "w", encoding="utf-8") as f:
               json.dump(state, f, indent=2, ensure_ascii=False)
-          print(f"Prepared single-URL queue for: {url}")
+          print(f"Prepared single-video ephemeral queue (subfolder={subfolder}) for: {title or url}")
           PY
 
-      - name: Run headless clipper pipeline
+      - name: Run headless clipper pipeline (Shorts + Long in one session)
         env:
+          GITHUB_ACTIONS: "true"
           FORCE_CLIP: ${{ inputs.force }}
+          NO_WHISPER: ${{ inputs.no_whisper }}
+          MAX_HEIGHT: ${{ inputs.max_height }}
         run: |
           mkdir -p cloud_output
+          if [ -f "cloud_clipper_config.json" ]; then
+            export MYCLIPER_CONFIG_PATH="$PWD/cloud_clipper_config.json"
+            echo "Using portable template: cloud_clipper_config.json"
+          fi
           EXTRA_ARGS=""
           if [ "$FORCE_CLIP" = "true" ]; then
-            EXTRA_ARGS="--force"
+            EXTRA_ARGS="$EXTRA_ARGS --force"
           fi
-          python3 headless_queue.py --output cloud_output $EXTRA_ARGS
+          if [ "$NO_WHISPER" != "false" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --no-whisper"
+          fi
+          MAX_H="${MAX_HEIGHT:-1080}"
+          python3 headless_queue.py --output cloud_output --max-height "$MAX_H" $EXTRA_ARGS
 
-      - name: Clean up sensitive cookies file
+      - name: Clean temp files & sensitive cookies
         if: always()
-        run: rm -f cookies.txt
+        run: |
+          rm -f cookies.txt queue_state.json
+          find cloud_output -type f \( -name '.tmp_*' -o -name '*.ass' -o -name '*.srt' -o -name '*.vtt' -o -name '*.part' \) -delete 2>/dev/null || true
 
-      - name: Upload clipped videos artifact
+      - name: Upload finished clips artifact (auto-expires in 1 day)
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mycliper-clips
-          path: cloud_output/**
+          name: mycliper-clips-${{ inputs.job_id || github.run_id }}
+          path: |
+            cloud_output/**/*.mp4
+            cloud_output/*.mp4
+            cloud_output/**/thumbnails/*.png
+            cloud_output/thumbnails/*.png
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 1

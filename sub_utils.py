@@ -368,7 +368,11 @@ def parse_timestamp_entries(text: str) -> List[dict]:
         r'`?(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\s*[-–—]\s*(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d+)?)`?'
     )
     md_pipe_pattern = re.compile(
-        r'^\s*\|\s*TITLE\s*:\s*(?P<title>.+?)(?:\s*\|\s*TOP\s*:\s*(?P<top>.+?))?\s*$',
+        r'^\s*\|\s*(?:TITLE\s*:\s*)?(?P<title>.+?)(?:\s*\|\s*TOP\s*:\s*(?P<top>.+?))?\s*$',
+        re.IGNORECASE
+    )
+    trailing_top_pattern = re.compile(
+        r'\s*\|\s*TOP\s*:\s*(?P<top>.+?)\s*$',
         re.IGNORECASE
     )
 
@@ -413,6 +417,11 @@ def parse_timestamp_entries(text: str) -> List[dict]:
                 top_text = pipe_match.group('top').strip()
                 has_top_field = True
         else:
+            top_match = trailing_top_pattern.search(rest)
+            if top_match:
+                top_text = top_match.group('top').strip()
+                has_top_field = True
+                rest = rest[:top_match.start()].strip()
             # Fallback for legacy format: clean leading separator after timestamps
             title_raw = re.sub(r'^[\s\-–—:|`]+', '', rest)
             title_raw = re.sub(r'[\s`]+$', '', title_raw).strip()
@@ -520,22 +529,85 @@ def reflow_subtitles(
         return False
 
 
+def _detect_subtitle_lang_rank(path: Path) -> Optional[int]:
+    """
+    Return preference rank for a subtitle file, strictly allowing ONLY:
+      - Hindi (Devanagari): rank 0 (hi-orig), 1 (hi / hi-in / Devanagari text)
+      - English (Roman):    rank 2 (en-orig), 3 (en / en-in / en-us / en-gb)
+      - Untagged / unknown: rank 4 ONLY if content looks Hindi (Devanagari) or English/Latin
+    Returns None for any other language tag (e.g. .es-orig, .fr, .de, .ar, .ru, .ja, etc.)
+    or non-Hindi/non-English script content.
+    """
+    parts = path.name.lower().split(".")
+    # Match language tag immediately before the subtitle extension (e.g. video.hi-orig.srt)
+    lang_tag = ""
+    if len(parts) >= 3:
+        cand = parts[-2].strip()
+        if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", cand):
+            lang_tag = cand
+
+    if lang_tag:
+        if lang_tag == "hi-orig":
+            return 0
+        if lang_tag == "hi" or lang_tag.startswith("hi-"):
+            return 1
+        if lang_tag == "en-orig":
+            return 2
+        if lang_tag == "en" or lang_tag.startswith("en-"):
+            return 3
+        return None
+
+    # Untagged subtitle (e.g. video.srt): inspect sample text script
+    try:
+        sample = path.read_text(encoding="utf-8", errors="ignore")[:4000]
+    except Exception:
+        return 4
+    deva_count = sum(1 for ch in sample if "\u0900" <= ch <= "\u097f")
+    if deva_count >= 5:
+        return 1
+    alpha_chars = [ch for ch in sample if ch.isalpha()]
+    if not alpha_chars:
+        return 4
+    ascii_alpha = sum(1 for ch in alpha_chars if ("a" <= ch.lower() <= "z"))
+    if (ascii_alpha / max(1, len(alpha_chars))) >= 0.70:
+        return 3
+    return None
+
+
 def find_matching_subtitles(video_path: str) -> Optional[str]:
-    """Finds any existing subtitle files (.srt, .vtt, etc.) matching the video stem."""
+    """
+    Finds matching subtitle files (.srt, .vtt, etc.) for the video stem.
+    Strictly prefers Hindi (Devanagari) first, then English (Roman), and skips all other languages.
+    """
     vp = Path(video_path)
     parent = vp.parent
     stem = vp.stem
 
-    exact_srt = vp.with_suffix(".srt")
-    if exact_srt.exists() and exact_srt.stat().st_size > 50:
-        return str(exact_srt)
+    candidates: List[Tuple[int, int, float, Path]] = []
+    seen: set[Path] = set()
 
-    exact_vtt = vp.with_suffix(".vtt")
-    if exact_vtt.exists() and exact_vtt.stat().st_size > 50:
-        if load_any_subtitles(str(exact_vtt), str(exact_srt)):
-            return str(exact_srt)
+    def _consider(f: Path) -> None:
+        if f == vp or f in seen or not f.exists():
+            return
+        ext = f.suffix.lower()
+        if ext not in (".srt", ".vtt", ".ass", ".ssa", ".lrc"):
+            return
+        try:
+            if f.stat().st_size <= 50:
+                return
+            mtime = f.stat().st_mtime
+        except OSError:
+            return
+        seen.add(f)
+        rank = _detect_subtitle_lang_rank(f)
+        if rank is None:
+            return
+        ext_rank = 0 if ext == ".srt" else 1
+        candidates.append((rank, ext_rank, -mtime, f))
 
-    candidates = []
+    for ext in (".srt", ".vtt"):
+        _consider(vp.with_suffix(ext))
+
     try:
         from yt_downloader import glob_escape
         pattern = f"{glob_escape(stem)}*"
@@ -543,23 +615,24 @@ def find_matching_subtitles(video_path: str) -> Optional[str]:
         pattern = f"{stem}*"
 
     for f in parent.glob(pattern):
-        if f == vp:
-            continue
-        ext = f.suffix.lower()
-        if ext in [".srt", ".vtt", ".ass", ".ssa", ".lrc"] and f.stat().st_size > 50:
-            candidates.append(f)
+        _consider(f)
 
-    # Prefer .srt
-    for c in candidates:
-        if c.suffix.lower() == ".srt":
-            return str(c)
+    if not candidates:
+        return None
 
-    # Convert .vtt to .srt
-    for c in candidates:
-        if c.suffix.lower() in [".vtt", ".ass", ".ssa", ".lrc"]:
-            conv_srt = vp.with_suffix(".srt")
-            if load_any_subtitles(str(c), str(conv_srt)):
-                return str(conv_srt)
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    chosen = candidates[0][3]
+    if chosen.suffix.lower() == ".srt":
+        return str(chosen)
+
+    conv_srt = vp.with_suffix(".srt")
+    try:
+        subs = load_any_subtitles(str(chosen))
+        if subs and len(subs) > 0:
+            subs.save(str(conv_srt), encoding="utf-8")
+            return str(conv_srt)
+    except Exception:
+        pass
 
     return None
 

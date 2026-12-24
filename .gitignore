@@ -45,10 +45,12 @@ env/
 !/downloaded_videos/audio/.gitkeep
 assets/bottom_fade_*x*.png
 
-# Authentication & Cookies (sensitive tokens)
+# Authentication, Cookies & Local Queue State (keep private out of git)
 cookies.txt
 *cookies*.txt
 .yt_chrome_profile/
 .github_cloud_config.json
 cloud_output/
+queue_state.json
+instances/*/queue_state.json
 
