@@ -21,10 +21,16 @@ import threading
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any, Tuple
 
-# Auto-switch to local .venv if executed with system python
+# Auto-switch to local .venv only when executed directly as a script (never on import,
+# so callers like pipeline_runner.py running under another Python are never replaced via os.execv).
 BASE_DIR = Path(__file__).resolve().parent
 venv_python = BASE_DIR / ".venv" / "bin" / "python3"
-if venv_python.exists() and sys.executable != str(venv_python) and not os.environ.get("_INSIDE_MYCLIPER_VENV"):
+if (
+    __name__ == "__main__"
+    and venv_python.exists()
+    and sys.executable != str(venv_python)
+    and not os.environ.get("_INSIDE_MYCLIPER_VENV")
+):
     os.environ["_INSIDE_MYCLIPER_VENV"] = "1"
     os.execv(str(venv_python), [str(venv_python)] + sys.argv)
 

@@ -1637,7 +1637,9 @@ class YouTubeQueuePanel(ctk.CTkFrame):
             self.btn_run_pipeline.configure(state="disabled", text="📤 Publishing...")
 
         def _worker():
-            cmd = ["python3", str(runner_script), "--profile", channel_id, "--upload-only"]
+            bot_venv_py = runner_script.parent / ".venv" / "bin" / "python3"
+            py_bin = str(bot_venv_py) if bot_venv_py.exists() else "python3"
+            cmd = [py_bin, str(runner_script), "--profile", channel_id, "--upload-only"]
             if install_schedule:
                 cmd.append("--install-schedule")
             try:

@@ -25,6 +25,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -199,6 +200,235 @@ def _format_speed(bps: float) -> str:
     return f"{bps / 1024:.0f} KB/s"
 
 
+def _probe_range_download(
+    api_download_url: str,
+    token: str,
+    ctx: ssl.SSLContext,
+) -> tuple[str, int, bool]:
+    """Resolve artifact redirect URL and probe total size + HTTP Range support."""
+    dl_url = _resolve_redirect_url(api_download_url, token)
+    req = urllib.request.Request(
+        dl_url,
+        headers={
+            "User-Agent": "MyCliper-CloudRunner/1.0",
+            "Range": "bytes=0-0",
+        },
+        method="GET",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=30, context=ctx)
+    except urllib.error.HTTPError:
+        return dl_url, 0, False
+    with resp:
+        status = getattr(resp, "status", resp.getcode())
+        if status == 206:
+            cr = resp.headers.get("Content-Range", "")
+            total = 0
+            if "/" in cr:
+                total_str = cr.split("/", 1)[1].strip()
+                if total_str.isdigit():
+                    total = int(total_str)
+            return dl_url, total, total > 0
+        cl = resp.headers.get("Content-Length", "")
+        total = int(cl) if cl.isdigit() else 0
+        return dl_url, total, False
+
+
+def _download_artifact_parallel(
+    api_download_url: str,
+    token: str,
+    part_path: Path,
+    dest_zip: Path,
+    total_size: int,
+    initial_dl_url: str,
+    existing_prefix: int = 0,
+    on_progress: Optional[Callable[[int, int, float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    max_retries: int = 8,
+    read_chunk_size: int = 256 * 1024,
+    num_connections: int = 8,
+    segment_size: int = 8 * 1024 * 1024,
+) -> bool:
+    """Download an artifact using parallel HTTP Range requests with pwrite()."""
+    ctx = _ssl_context()
+    meta_path = part_path.with_suffix(part_path.suffix + ".chunks.json")
+
+    # Build fixed segment table covering [resume_base, total_size - 1]
+    resume_base = max(0, min(existing_prefix, total_size))
+    completed_segments: Set[int] = set()
+    if meta_path.exists():
+        try:
+            saved = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                int(saved.get("total_size", -1)) == total_size
+                and int(saved.get("segment_size", -1)) == segment_size
+                and int(saved.get("resume_base", -1)) == resume_base
+            ):
+                completed_segments = {int(i) for i in saved.get("completed", [])}
+        except Exception:
+            completed_segments = set()
+
+    segments = []
+    pos = resume_base
+    idx = 0
+    while pos < total_size:
+        end = min(pos + segment_size - 1, total_size - 1)
+        segments.append((idx, pos, end))
+        pos = end + 1
+        idx += 1
+
+    pending = [s for s in segments if s[0] not in completed_segments]
+    pre_done_bytes = resume_base + sum((e - s + 1) for i, s, e in segments if i in completed_segments)
+
+    # Ensure part file exists and is writable for positioned writes
+    flags = os.O_CREAT | os.O_RDWR
+    fd = os.open(str(part_path), flags, 0o644)
+    lock = threading.Lock()
+    state = {
+        "dl_url": initial_dl_url,
+        "downloaded": pre_done_bytes,
+        "start_bytes": pre_done_bytes,
+        "start_ts": time.monotonic(),
+        "last_sample_ts": time.monotonic(),
+        "last_sample_bytes": pre_done_bytes,
+        "last_report_ts": 0.0,
+        "ema_bps": 0.0,
+        "cancelled": False,
+        "completed": set(completed_segments),
+    }
+
+    def _refresh_url() -> str:
+        fresh = _resolve_redirect_url(api_download_url, token)
+        with lock:
+            state["dl_url"] = fresh
+        return fresh
+
+    def _save_meta() -> None:
+        try:
+            tmp = meta_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "total_size": total_size,
+                        "segment_size": segment_size,
+                        "resume_base": resume_base,
+                        "completed": sorted(state["completed"]),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, meta_path)
+        except Exception:
+            pass
+
+    def _add_progress(n_bytes: int, force: bool = False) -> None:
+        cb_args = None
+        with lock:
+            state["downloaded"] += n_bytes
+            now = time.monotonic()
+            if force or (now - state["last_report_ts"]) >= 0.5:
+                dt = max(now - state["last_sample_ts"], 0.001)
+                inst_bps = max(state["downloaded"] - state["last_sample_bytes"], 0) / dt
+                ema = state["ema_bps"]
+                ema = inst_bps if ema <= 0 else (0.35 * inst_bps + 0.65 * ema)
+                state["ema_bps"] = ema
+                state["last_sample_ts"] = now
+                state["last_sample_bytes"] = state["downloaded"]
+                state["last_report_ts"] = now
+                rem = max(total_size - state["downloaded"], 0)
+                eta_s = (rem / ema) if (rem > 0 and ema > 0) else 0.0
+                cb_args = (state["downloaded"], total_size, ema, _format_eta(eta_s))
+        if cb_args and on_progress:
+            on_progress(*cb_args)
+
+    def _download_segment(seg_idx: int, seg_start: int, seg_end: int) -> None:
+        seg_cur = seg_start
+        seg_total = seg_end - seg_start + 1
+        last_err: Optional[Exception] = None
+        for attempt in range(1, max_retries + 1):
+            if state["cancelled"] or (cancel_check and cancel_check()):
+                state["cancelled"] = True
+                return
+            try:
+                with lock:
+                    url = state["dl_url"]
+                if attempt > 1:
+                    url = _refresh_url()
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": "MyCliper-CloudRunner/1.0",
+                        "Range": f"bytes={seg_cur}-{seg_end}",
+                    },
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+                    status = getattr(resp, "status", resp.getcode())
+                    if status != 206:
+                        raise urllib.error.URLError(f"Expected 206 Partial Content, got HTTP {status}")
+                    while seg_cur <= seg_end:
+                        if state["cancelled"] or (cancel_check and cancel_check()):
+                            state["cancelled"] = True
+                            return
+                        want = min(read_chunk_size, seg_end - seg_cur + 1)
+                        chunk = resp.read(want)
+                        if not chunk:
+                            break
+                        os.pwrite(fd, chunk, seg_cur)
+                        seg_cur += len(chunk)
+                        _add_progress(len(chunk))
+                if seg_cur <= seg_end:
+                    raise urllib.error.ContentTooShortError(
+                        f"Segment {seg_idx} ended early ({seg_cur - seg_start}/{seg_total} bytes)",
+                        None,
+                    )
+                with lock:
+                    state["completed"].add(seg_idx)
+                    _save_meta()
+                return
+            except urllib.error.HTTPError as exc:
+                last_err = exc
+                if exc.code in (401, 403):
+                    try:
+                        _refresh_url()
+                    except Exception:
+                        pass
+            except (urllib.error.URLError, TimeoutError, OSError, io.BlockingIOError) as exc:
+                last_err = exc
+            if attempt < max_retries:
+                wait_s = min(2 * attempt, 10)
+                for _ in range(wait_s * 2):
+                    if state["cancelled"] or (cancel_check and cancel_check()):
+                        state["cancelled"] = True
+                        return
+                    time.sleep(0.5)
+        raise RuntimeError(f"Segment {seg_idx} failed after {max_retries} attempts: {last_err}") from last_err
+
+    try:
+        if pending:
+            with ThreadPoolExecutor(max_workers=max(1, min(num_connections, len(pending)))) as pool:
+                futures = [pool.submit(_download_segment, i, s, e) for i, s, e in pending]
+                for fut in as_completed(futures):
+                    fut.result()
+        if state["cancelled"]:
+            return False
+    finally:
+        os.close(fd)
+
+    final_size = part_path.stat().st_size if part_path.exists() else 0
+    if final_size < total_size:
+        raise RuntimeError(f"Parallel download incomplete ({final_size}/{total_size} bytes)")
+
+    if on_progress:
+        elapsed = max(time.monotonic() - state["start_ts"], 0.001)
+        avg_bps = max(state["downloaded"] - state["start_bytes"], 0) / elapsed
+        on_progress(total_size, total_size, avg_bps or state["ema_bps"], "0s")
+
+    meta_path.unlink(missing_ok=True)
+    os.replace(part_path, dest_zip)
+    return True
+
+
 def _download_artifact_zip_to_disk(
     api_download_url: str,
     token: str,
@@ -208,18 +438,56 @@ def _download_artifact_zip_to_disk(
     cancel_check: Optional[Callable[[], bool]] = None,
     max_retries: int = 8,
     chunk_size: int = 256 * 1024,
+    num_connections: int = 8,
 ) -> bool:
     """
     Stream a GitHub Actions artifact ZIP directly to `dest_zip` on disk with:
+    - Parallel multi-connection HTTP Range downloads (8 streams by default) to avoid CDN throttling
     - Low constant RAM usage (never buffers multi-GB ZIPs in memory)
     - HTTP Range resume & fresh redirect URL resolution on transient drops
-    - Per-read timeout (60s) instead of a single silent blocking read
+    - Automatic fallback to single-stream download if server lacks Range support
     - Responsive cancel_check() and throttled progress callbacks
     Returns True if completed, False if cancelled.
     """
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_zip.with_suffix(dest_zip.suffix + ".part")
     ctx = _ssl_context()
+    existing_bytes = part_path.stat().st_size if part_path.exists() else 0
+
+    # Fast path: parallel multi-connection Range download for artifacts >= 8 MB
+    if num_connections > 1:
+        try:
+            dl_url, probed_total, supports_range = _probe_range_download(api_download_url, token, ctx)
+            total_for_parallel = probed_total or expected_size
+            if supports_range and total_for_parallel >= 8 * 1024 * 1024:
+                meta_path = part_path.with_suffix(part_path.suffix + ".chunks.json")
+                resume_base = existing_bytes
+                if meta_path.exists():
+                    try:
+                        saved = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if int(saved.get("total_size", -1)) == total_for_parallel:
+                            resume_base = int(saved.get("resume_base", existing_bytes))
+                    except Exception:
+                        resume_base = existing_bytes
+                return _download_artifact_parallel(
+                    api_download_url=api_download_url,
+                    token=token,
+                    part_path=part_path,
+                    dest_zip=dest_zip,
+                    total_size=total_for_parallel,
+                    initial_dl_url=dl_url,
+                    existing_prefix=resume_base,
+                    on_progress=on_progress,
+                    cancel_check=cancel_check,
+                    max_retries=max_retries,
+                    read_chunk_size=chunk_size,
+                    num_connections=num_connections,
+                )
+        except Exception as exc:
+            if cancel_check and cancel_check():
+                return False
+            print(f"[CloudRunner] Parallel download fallback to single-stream: {exc}", flush=True)
+
     last_err: Optional[Exception] = None
     downloaded = part_path.stat().st_size if part_path.exists() else 0
     total_size = expected_size
@@ -557,10 +825,44 @@ def download_and_extract_artifact(
     print(f"[CloudRunner] Downloading '{found_name}' ({size_mb:.1f} MB)...")
 
     tmp_zip = dest_dir / f".cloud_clips_{run_id}.zip"
+    progress_file = dest_dir / f".cloud_clips_{run_id}.progress.json"
     last_print = 0.0
+    last_prog_write = 0.0
+
+    def _write_progress(status: str, done: int, total: int, bps: float, eta: str) -> None:
+        nonlocal last_prog_write
+        now = time.monotonic()
+        if status == "downloading" and done < total and (now - last_prog_write) < 1.0:
+            return
+        last_prog_write = now
+        try:
+            pct = round((done / total) * 100, 1) if total > 0 else 0.0
+            tmp_p = progress_file.with_suffix(".tmp")
+            tmp_p.write_text(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "artifact_name": found_name,
+                        "status": status,
+                        "downloaded_bytes": int(done),
+                        "total_bytes": int(total),
+                        "percent": pct,
+                        "speed_bps": float(bps or 0.0),
+                        "speed_str": _format_speed(bps) if bps and bps > 0 else "",
+                        "eta": eta,
+                        "connections": 8,
+                        "updated_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp_p, progress_file)
+        except Exception:
+            pass
 
     def _cli_prog(done: int, total: int, bps: float, eta: str) -> None:
         nonlocal last_print
+        _write_progress("downloading", done, total, bps, eta)
         now = time.monotonic()
         if done < total and (now - last_print) < 2.0:
             return
@@ -573,6 +875,7 @@ def download_and_extract_artifact(
             flush=True,
         )
 
+    _write_progress("downloading", 0, expected_bytes, 0.0, "starting...")
     ok = _download_artifact_zip_to_disk(
         dl_url,
         token,
@@ -582,12 +885,15 @@ def download_and_extract_artifact(
     )
     if not ok:
         tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
+        progress_file.unlink(missing_ok=True)
         return 0
 
+    _write_progress("extracting", expected_bytes, expected_bytes, 0.0, "unzipping...")
     try:
         extracted = _extract_zip_from_disk(tmp_zip, dest_dir, verbose=True)
     except Exception as unzip_exc:
         # Keep ZIP on disk if extraction fails so downloaded clips are never lost!
+        _write_progress("error", expected_bytes, expected_bytes, 0.0, str(unzip_exc)[:80])
         print(
             f"[CloudRunner] ERROR unzipping '{tmp_zip}': {unzip_exc}\n"
             f"[CloudRunner] Keeping ZIP file on disk so you can inspect or re-extract manually.",
@@ -598,6 +904,7 @@ def download_and_extract_artifact(
     # Unzip succeeded cleanly -> remove local ZIP and delete GitHub artifact
     tmp_zip.unlink(missing_ok=True)
     tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
+    progress_file.unlink(missing_ok=True)
     print(f"[CloudRunner] Auto-unzipped {extracted} file(s) into: {dest_dir}")
     if extracted > 0 and target.get("id"):
         _delete_artifact(repo, int(target["id"]), token)
@@ -655,11 +962,39 @@ def sync_cookies_to_github(
     cookies_path = BASE_DIR / "cookies.txt"
     if (not cookies_path.exists() or cookies_path.stat().st_size == 0 or not _has_youtube_login_info(cookies_path)):
         try:
-            from yt_downloader import YT_CHROME_PROFILE_DIR, export_youtube_cookies_from_profile
-            if YT_CHROME_PROFILE_DIR.exists():
-                ok, cnt, _ = export_youtube_cookies_from_profile(dest_file=cookies_path)
-                if ok and cnt > 0:
-                    print(f"[CloudRunner] Restored full YouTube cookies ({cnt}) from Chrome profile.", flush=True)
+            venv_python = BASE_DIR / ".venv" / "bin" / "python3"
+            if venv_python.exists() and os.path.abspath(sys.executable) != os.path.abspath(str(venv_python)):
+                env = os.environ.copy()
+                env["_INSIDE_MYCLIPER_VENV"] = "1"
+                helper_code = (
+                    "import json, sys; "
+                    "from pathlib import Path; "
+                    "from yt_downloader import YT_CHROME_PROFILE_DIR, export_youtube_cookies_from_profile; "
+                    "dest = Path(sys.argv[1]); "
+                    "res = export_youtube_cookies_from_profile(dest_file=dest) if YT_CHROME_PROFILE_DIR.exists() else (False, 0, ''); "
+                    "print(json.dumps({'ok': bool(res[0]), 'count': int(res[1]), 'msg': str(res[2])}))"
+                )
+                proc = subprocess.run(
+                    [str(venv_python), "-c", helper_code, str(cookies_path)],
+                    cwd=str(BASE_DIR),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    info = json.loads(proc.stdout.strip().splitlines()[-1])
+                    if info.get("ok") and info.get("count", 0) > 0:
+                        print(f"[CloudRunner] Restored full YouTube cookies ({info['count']}) from Chrome profile.", flush=True)
+                elif proc.stderr.strip():
+                    print(f"[CloudRunner] Chrome cookie restore warning: {proc.stderr.strip().splitlines()[-1]}", flush=True)
+            else:
+                from yt_downloader import YT_CHROME_PROFILE_DIR, export_youtube_cookies_from_profile
+                if YT_CHROME_PROFILE_DIR.exists():
+                    ok, cnt, _ = export_youtube_cookies_from_profile(dest_file=cookies_path)
+                    if ok and cnt > 0:
+                        print(f"[CloudRunner] Restored full YouTube cookies ({cnt}) from Chrome profile.", flush=True)
         except Exception as exc:
             print(f"[CloudRunner] Chrome cookie restore warning: {exc}", flush=True)
 
@@ -875,6 +1210,92 @@ def push_template_to_github(commit_message: str = "chore: sync cloud clipper tem
         return False, f"Push template error: {exc}"
 
 
+RUNS_STATE_FILE = BASE_DIR / ".cloud_runs_state.json"
+_RUNS_STATE_LOCK = threading.Lock()
+
+
+def _extract_yt_video_id(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/)([A-Za-z0-9_-]{11})", str(url or ""))
+    return m.group(1) if m else ""
+
+
+def _short_video_label(title: str, max_len: int = 44) -> str:
+    clean = re.sub(r"\s+", " ", str(title or "").strip())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1]
+    if " " in cut and len(cut.rsplit(" ", 1)[0]) >= max_len // 2:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" -|,:;") + "…"
+
+
+def _clean_failure_summary(is_yt_auth: bool, raw_reason: str) -> str:
+    txt = str(raw_reason or "").strip()
+    if is_yt_auth or re.search(r"not a bot|sign in to confirm|anti-bot|cookie", txt, re.I):
+        return "YouTube bot check — cookies expired (re-login / sync YT_COOKIES_TXT)"
+    # Strip ISO timestamp prefix like 2026-12-24T03:20:21.7604648Z
+    txt = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*", "", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:140] + ("…" if len(txt) > 140 else "") if txt else "Workflow failed"
+
+
+def _record_run_state(
+    run_id: int,
+    *,
+    job_id: str = "",
+    channel_id: str = "",
+    video_url: str = "",
+    video_title: str = "",
+    attempt: int = 1,
+    max_retries: int = 3,
+    status: str = "",
+    conclusion: str = "",
+    error_summary: str = "",
+    yt_auth_issue: bool = False,
+    extracted: int = 0,
+) -> None:
+    if not run_id:
+        return
+    with _RUNS_STATE_LOCK:
+        try:
+            data: Dict[str, Any] = {}
+            if RUNS_STATE_FILE.exists():
+                try:
+                    data = json.loads(RUNS_STATE_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            runs_map = data.get("runs") if isinstance(data.get("runs"), dict) else {}
+            key = str(run_id)
+            prev = runs_map.get(key) if isinstance(runs_map.get(key), dict) else {}
+            now_ts = time.time()
+            runs_map[key] = {
+                "run_id": int(run_id),
+                "job_id": job_id or prev.get("job_id", ""),
+                "channel_id": channel_id or prev.get("channel_id", ""),
+                "video_url": video_url or prev.get("video_url", ""),
+                "video_id": _extract_yt_video_id(video_url or prev.get("video_url", "")),
+                "video_title": video_title or prev.get("video_title", ""),
+                "attempt": int(attempt or prev.get("attempt", 1)),
+                "max_retries": int(max_retries or prev.get("max_retries", 3)),
+                "status": status or prev.get("status", ""),
+                "conclusion": conclusion if conclusion != "" else prev.get("conclusion", ""),
+                "error_summary": error_summary if error_summary != "" else prev.get("error_summary", ""),
+                "yt_auth_issue": bool(yt_auth_issue or prev.get("yt_auth_issue", False)),
+                "extracted": int(extracted or prev.get("extracted", 0)),
+                "started_at": prev.get("started_at") or now_ts,
+                "updated_at": now_ts,
+            }
+            # Keep last 120 runs
+            if len(runs_map) > 120:
+                ordered = sorted(runs_map.items(), key=lambda kv: float(kv[1].get("updated_at") or 0.0), reverse=True)
+                runs_map = dict(ordered[:120])
+            tmp = RUNS_STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"runs": runs_map}, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, RUNS_STATE_FILE)
+        except Exception:
+            pass
+
+
 def _inspect_run_failure_reason(repo: str, run_id: int, token: str) -> tuple[bool, str]:
     """Check GitHub run jobs/logs to see if YouTube bot check / cookies caused the failure."""
     try:
@@ -885,7 +1306,7 @@ def _inspect_run_failure_reason(repo: str, run_id: int, token: str) -> tuple[boo
             for st in job.get("steps", []):
                 if st.get("conclusion") == "failure":
                     failed_steps.append(str(st.get("name", "")))
-        summary = f"Failed step(s): {', '.join(failed_steps)}" if failed_steps else "Workflow failed"
+        summary = f"Failed step: {', '.join(failed_steps)}" if failed_steps else "Workflow failed"
 
         # Try fetching raw logs ZIP (best-effort)
         is_yt_auth = False
@@ -912,10 +1333,10 @@ def _inspect_run_failure_reason(repo: str, run_id: int, token: str) -> tuple[boo
             pass
 
         if is_yt_auth:
-            return True, f"YouTube auth/bot block detected ({snippet or summary})"
-        return False, summary
+            return True, _clean_failure_summary(True, snippet or summary)
+        return False, _clean_failure_summary(False, summary)
     except Exception as exc:
-        return False, str(exc)
+        return False, _clean_failure_summary(False, str(exc))
 
 
 def _run_single_cloud_video(
@@ -933,6 +1354,7 @@ def _run_single_cloud_video(
 ) -> Dict[str, Any]:
     url = str(item.get("url", "")).strip()
     title = str(item.get("title") or url).strip()
+    label = _short_video_label(title)
     timestamps = str(item.get("timestamps", "")).strip()
     last_err = ""
     yt_auth_issue = False
@@ -940,7 +1362,7 @@ def _run_single_cloud_video(
     for attempt in range(1, max_retries + 1):
         job_id = f"{re.sub(r'[^a-zA-Z0-9_-]+', '', channel_id) or 'ch'}-{uuid.uuid4().hex[:8]}"
         art_name = f"{ARTIFACT_NAME}-{job_id}"
-        log_fn(f"[CloudClipper] [{title[:48]}] Dispatching GitHub runner (attempt {attempt}/{max_retries}, job={job_id})...")
+        log_fn(f"[Cloud] [{label}] Dispatching runner (attempt {attempt}/{max_retries}, job={job_id})...")
 
         existing_ids: Set[int] = set()
         try:
@@ -966,8 +1388,8 @@ def _run_single_cloud_video(
             )
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
-            last_err = f"Dispatch HTTP {e.code}: {err_body[:200]}"
-            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+            last_err = f"Dispatch HTTP {e.code}: {err_body[:160]}"
+            log_fn(f"[Cloud] [{label}] FAILED to dispatch -> {last_err}")
             if attempt < max_retries:
                 time.sleep(8 * attempt)
                 continue
@@ -996,7 +1418,7 @@ def _run_single_cloud_video(
 
         if not run:
             last_err = "Could not locate triggered GitHub Actions run."
-            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+            log_fn(f"[Cloud] [{label}] {last_err}")
             if attempt < max_retries:
                 time.sleep(8)
                 continue
@@ -1004,7 +1426,17 @@ def _run_single_cloud_video(
 
         run_id = int(run["id"])
         html_url = run.get("html_url", f"https://github.com/{repo}/actions/runs/{run_id}")
-        log_fn(f"[CloudClipper] [{title[:48]}] Run #{run_id} started -> {html_url}")
+        log_fn(f"[Cloud] [{label}] Run #{run_id} (attempt {attempt}/{max_retries}) -> {html_url}")
+        _record_run_state(
+            run_id,
+            job_id=job_id,
+            channel_id=channel_id,
+            video_url=url,
+            video_title=title,
+            attempt=attempt,
+            max_retries=max_retries,
+            status="queued",
+        )
 
         last_status = ""
         conclusion = ""
@@ -1012,13 +1444,14 @@ def _run_single_cloud_video(
             try:
                 info = get_run(repo, run_id, token)
             except Exception as poll_exc:
-                log_fn(f"[CloudClipper] [{title[:48]}] Poll warning: {poll_exc}; retrying...")
+                log_fn(f"[Cloud] [{label}] Poll warning: {poll_exc}; retrying...")
                 time.sleep(10)
                 continue
             status = str(info.get("status", ""))
             conclusion = str(info.get("conclusion", "") or "")
             if status != last_status:
-                log_fn(f"[CloudClipper] [{title[:48]}] Run #{run_id}: {status}" + (f" ({conclusion})" if conclusion else ""))
+                log_fn(f"[Cloud] [{label}] Run #{run_id}: {status}" + (f" ({conclusion})" if conclusion else ""))
+                _record_run_state(run_id, status=status, conclusion=conclusion)
                 last_status = status
             if status == "completed":
                 break
@@ -1028,29 +1461,31 @@ def _run_single_cloud_video(
             extracted = download_and_extract_artifact(repo, run_id, token, dest_dir, artifact_name=art_name)
         except Exception as dl_exc:
             extracted = 0
-            last_err = f"Artifact download/unzip failed: {dl_exc}"
-            log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+            last_err = f"Download/unzip failed: {dl_exc}"
+            log_fn(f"[Cloud] [{label}] {last_err}")
 
         if conclusion == "success" and extracted > 0:
-            log_fn(f"[CloudClipper] [{title[:48]}] DONE! Extracted {extracted} clip file(s) -> {dest_dir}")
+            _record_run_state(run_id, status="completed", conclusion="success", extracted=extracted, error_summary="")
+            log_fn(f"[Cloud] [{label}] OK — {extracted} file(s) extracted -> {dest_dir}")
             return {"ok": True, "url": url, "title": title, "extracted": extracted, "run_id": run_id, "error": "", "yt_auth_issue": False}
 
         if extracted > 0 and conclusion != "success":
-            log_fn(f"[CloudClipper] [{title[:48]}] Partial success ({extracted} file(s), conclusion={conclusion}).")
+            _record_run_state(run_id, status="completed", conclusion=conclusion, extracted=extracted, error_summary=f"Partial ({conclusion})")
+            log_fn(f"[Cloud] [{label}] PARTIAL OK — {extracted} file(s), conclusion={conclusion}")
             return {"ok": True, "url": url, "title": title, "extracted": extracted, "run_id": run_id, "error": f"conclusion={conclusion}", "yt_auth_issue": False}
 
         is_yt, reason = _inspect_run_failure_reason(repo, run_id, token)
         yt_auth_issue = yt_auth_issue or is_yt
-        last_err = f"Run #{run_id} ended '{conclusion}': {reason}"
-        log_fn(f"[CloudClipper] [{title[:48]}] {last_err}")
+        last_err = f"Run #{run_id} failed: {reason}"
+        _record_run_state(run_id, status="completed", conclusion=conclusion or "failure", error_summary=reason, yt_auth_issue=is_yt)
+        log_fn(f"[Cloud] [{label}] FAIL (attempt {attempt}/{max_retries}) — {reason}")
         if is_yt:
             log_fn(
-                "[CloudClipper] ⚠️ YOUTUBE BLOCK / COOKIE ISSUE DETECTED! "
-                "Open MyCliper and click '🔄 Push Cookies → GitHub' (or re-login to YouTube) to refresh YT_COOKIES_TXT."
+                "[Cloud] FIX: Open MyCliper -> re-login to YouTube or click 'Push Cookies -> GitHub' to update YT_COOKIES_TXT."
             )
         if attempt < max_retries:
             wait_s = 12 * attempt
-            log_fn(f"[CloudClipper] [{title[:48]}] Retrying in {wait_s}s ({attempt + 1}/{max_retries})...")
+            log_fn(f"[Cloud] [{label}] Retrying in {wait_s}s ({attempt + 1}/{max_retries})...")
             time.sleep(wait_s)
 
     return {"ok": False, "url": url, "title": title, "extracted": 0, "error": last_err, "yt_auth_issue": yt_auth_issue}
@@ -1126,13 +1561,18 @@ def dispatch_and_collect_cloud_videos(
     yt_auth_issue = any(bool(r.get("yt_auth_issue")) for r in results)
 
     log_fn(
-        f"[CloudClipper] Batch complete: {completed} succeeded, {failed} failed, "
-        f"{extracted_total} clip file(s) extracted -> {dest_dir}"
+        f"[Cloud] Batch complete: {completed} succeeded, {failed} failed, "
+        f"{extracted_total} file(s) extracted -> {dest_dir}"
     )
+    for r in results:
+        tag = "OK" if r.get("ok") else "FAIL"
+        rid_s = f"Run #{r['run_id']}" if r.get("run_id") else "no-run"
+        detail = f"{r.get('extracted', 0)} file(s)" if r.get("ok") else str(r.get("error") or "failed")
+        log_fn(f"[Cloud]   [{tag}] {_short_video_label(r.get('title', ''))} ({rid_s}) — {detail}")
     if yt_auth_issue:
         log_fn(
-            "[CloudClipper] ACTION NEEDED: One or more videos hit a YouTube login/bot block. "
-            "Open MyCliper -> click 'Login to YouTube' or '🔄 Push Cookies → GitHub'!"
+            "[Cloud] ACTION NEEDED: One or more videos hit a YouTube bot/cookie block. "
+            "Open MyCliper -> re-login to YouTube or click 'Push Cookies -> GitHub'."
         )
     return {
         "ok": completed > 0 or failed == 0,
