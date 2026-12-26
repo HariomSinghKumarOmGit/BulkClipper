@@ -156,7 +156,7 @@ jobs:
           rm -f cookies.txt queue_state.json
           find cloud_output -type f \( -name '.tmp_*' -o -name '*.ass' -o -name '*.srt' -o -name '*.vtt' -o -name '*.part' \) -delete 2>/dev/null || true
 
-      - name: Upload finished clips artifact (auto-expires in 1 day)
+      - name: Upload finished clips artifact (auto-expires in 7 days)
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -167,4 +167,4 @@ jobs:
             cloud_output/**/thumbnails/*.png
             cloud_output/thumbnails/*.png
           if-no-files-found: warn
-          retention-days: 1
+          retention-days: 7

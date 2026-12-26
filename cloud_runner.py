@@ -416,8 +416,10 @@ def _download_artifact_parallel(
         os.close(fd)
 
     final_size = part_path.stat().st_size if part_path.exists() else 0
-    if final_size < total_size:
-        raise RuntimeError(f"Parallel download incomplete ({final_size}/{total_size} bytes)")
+    if len(state["completed"]) < len(segments) or final_size < total_size:
+        raise RuntimeError(
+            f"Parallel download incomplete ({len(state['completed'])}/{len(segments)} segments, {final_size}/{total_size} bytes)"
+        )
 
     if on_progress:
         elapsed = max(time.monotonic() - state["start_ts"], 0.001)
@@ -439,6 +441,7 @@ def _download_artifact_zip_to_disk(
     max_retries: int = 8,
     chunk_size: int = 256 * 1024,
     num_connections: int = 8,
+    force_fresh: bool = False,
 ) -> bool:
     """
     Stream a GitHub Actions artifact ZIP directly to `dest_zip` on disk with:
@@ -451,6 +454,11 @@ def _download_artifact_zip_to_disk(
     """
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_zip.with_suffix(dest_zip.suffix + ".part")
+    meta_path = part_path.with_suffix(part_path.suffix + ".chunks.json")
+    if force_fresh:
+        dest_zip.unlink(missing_ok=True)
+        part_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
     ctx = _ssl_context()
     existing_bytes = part_path.stat().st_size if part_path.exists() else 0
 
@@ -460,7 +468,6 @@ def _download_artifact_zip_to_disk(
             dl_url, probed_total, supports_range = _probe_range_download(api_download_url, token, ctx)
             total_for_parallel = probed_total or expected_size
             if supports_range and total_for_parallel >= 8 * 1024 * 1024:
-                meta_path = part_path.with_suffix(part_path.suffix + ".chunks.json")
                 resume_base = existing_bytes
                 if meta_path.exists():
                     try:
@@ -487,6 +494,10 @@ def _download_artifact_zip_to_disk(
             if cancel_check and cancel_check():
                 return False
             print(f"[CloudRunner] Parallel download fallback to single-stream: {exc}", flush=True)
+            # Never resume a sparse multi-segment .part file with single-stream Range (leaves zero-filled holes!)
+            if meta_path.exists():
+                part_path.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
 
     last_err: Optional[Exception] = None
     downloaded = part_path.stat().st_size if part_path.exists() else 0
@@ -798,6 +809,7 @@ def download_and_extract_artifact(
     token: str,
     dest_dir: Path,
     artifact_name: Optional[str] = None,
+    force_fresh: bool = False,
 ) -> int:
     url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
     data = json.loads(_gh_request(url, token).decode("utf-8"))
@@ -882,6 +894,7 @@ def download_and_extract_artifact(
         tmp_zip,
         expected_size=expected_bytes,
         on_progress=_cli_prog,
+        force_fresh=force_fresh,
     )
     if not ok:
         tmp_zip.with_suffix(".zip.part").unlink(missing_ok=True)
@@ -1464,10 +1477,29 @@ def _run_single_cloud_video(
             last_err = f"Download/unzip failed: {dl_exc}"
             log_fn(f"[Cloud] [{label}] {last_err}")
 
+        if conclusion == "success" and extracted == 0:
+            # The cloud clip already SUCCEEDED and is stored on GitHub (7 days).
+            # Never waste a re-clip when only the local download/unzip failed (e.g. Mac sleep).
+            log_fn(f"[Cloud] [{label}] Retrying fresh artifact download for already-completed Run #{run_id} (no re-clip)...")
+            try:
+                extracted = download_and_extract_artifact(
+                    repo, run_id, token, dest_dir, artifact_name=art_name, force_fresh=True
+                )
+            except Exception as dl_exc2:
+                extracted = 0
+                last_err = f"Stored on GitHub Run #{run_id} (download retry failed: {dl_exc2})"
+                log_fn(f"[Cloud] [{label}] {last_err}")
+
         if conclusion == "success" and extracted > 0:
             _record_run_state(run_id, status="completed", conclusion="success", extracted=extracted, error_summary="")
             log_fn(f"[Cloud] [{label}] OK — {extracted} file(s) extracted -> {dest_dir}")
             return {"ok": True, "url": url, "title": title, "extracted": extracted, "run_id": run_id, "error": "", "yt_auth_issue": False}
+
+        if conclusion == "success" and extracted == 0:
+            msg = f"Clipped & stored on GitHub Run #{run_id} (7d) — run --collect-pending when back online"
+            _record_run_state(run_id, status="completed", conclusion="success", extracted=0, error_summary=msg)
+            log_fn(f"[Cloud] [{label}] {msg}")
+            return {"ok": False, "url": url, "title": title, "extracted": 0, "run_id": run_id, "error": msg, "yt_auth_issue": False, "stored_on_cloud": True}
 
         if extracted > 0 and conclusion != "success":
             _record_run_state(run_id, status="completed", conclusion=conclusion, extracted=extracted, error_summary=f"Partial ({conclusion})")
@@ -1499,6 +1531,7 @@ def dispatch_and_collect_cloud_videos(
     max_height: Optional[int] = None,
     max_retries: Optional[int] = None,
     logger_fn: Optional[Callable[[str], None]] = None,
+    on_item_done: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
     Dispatch 1 GitHub Actions runner per video in parallel, monitor all runs,
@@ -1553,7 +1586,13 @@ def dispatch_and_collect_cloud_videos(
             for it in valid_items
         ]
         for fut in as_completed(futs):
-            results.append(fut.result())
+            item_res = fut.result()
+            results.append(item_res)
+            if on_item_done:
+                try:
+                    on_item_done(item_res)
+                except Exception:
+                    pass
 
     completed = sum(1 for r in results if r.get("ok"))
     failed = sum(1 for r in results if not r.get("ok"))
@@ -1774,6 +1813,199 @@ def download_via_github(
     }
 
 
+def dispatch_cloud_videos_only(
+    items: list[Dict[str, Any]],
+    channel_id: str = "",
+    subfolder_per_video: bool = False,
+    max_height: Optional[int] = None,
+    logger_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Fire-and-forget dispatch: launch 1 GitHub Actions runner per video and return immediately.
+    Your Mac can sleep or shut down right after; finished clips stay stored as GitHub artifacts
+    for 7 days until you run `--collect-pending` to download & unzip them.
+    """
+    log_fn = logger_fn or (lambda msg: print(msg, flush=True))
+    cfg = load_cloud_config()
+    repo = str(cfg.get("repo", DEFAULT_REPO))
+    workflow = str(cfg.get("workflow", DEFAULT_WORKFLOW))
+    ref = str(cfg.get("ref", DEFAULT_REF))
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or str(cfg.get("github_token", "")).strip()
+    if not token:
+        raise RuntimeError("No GitHub token configured in mycliper/.github_cloud_config.json or GITHUB_TOKEN env.")
+
+    eff_max_height = int(max_height if max_height is not None else cfg.get("max_height", 1080))
+    valid_items = [
+        it for it in items
+        if str(it.get("url", "")).strip() and str(it.get("timestamps", "")).strip()
+    ]
+    if not valid_items:
+        return {"ok": True, "dispatched": 0, "runs": []}
+
+    sync_cookies_to_github(cfg)
+    dispatched: list[Dict[str, Any]] = []
+    for it in valid_items:
+        url = str(it.get("url", "")).strip()
+        title = str(it.get("title") or url).strip()
+        ts = str(it.get("timestamps", "")).strip()
+        job_id = f"{re.sub(r'[^a-zA-Z0-9_-]+', '', channel_id) or 'ch'}-{uuid.uuid4().hex[:8]}"
+        existing_ids: Set[int] = set()
+        try:
+            existing_ids = {int(r.get("id", 0) or 0) for r in _list_recent_runs(repo, workflow, token, per_page=30)}
+        except Exception:
+            pass
+        started_at = time.time()
+        trigger_workflow(
+            repo=repo,
+            workflow=workflow,
+            ref=ref,
+            token=token,
+            video_url=url,
+            timestamps=ts,
+            video_title=title,
+            subfolder_per_video=subfolder_per_video,
+            channel_id=channel_id,
+            job_id=job_id,
+            max_height=eff_max_height,
+            no_whisper=True,
+        )
+        run = None
+        for _ in range(15):
+            time.sleep(2)
+            runs = _list_recent_runs(repo, workflow, token, per_page=30)
+            matched = next(
+                (r for r in runs if job_id in str(r.get("display_title", "") or r.get("name", ""))),
+                None,
+            )
+            if matched and int(matched.get("id", 0) or 0) not in existing_ids:
+                run = matched
+                break
+            fb = find_latest_run(repo, workflow, token, after_ts=started_at, exclude_ids=existing_ids, claim=True)
+            if fb:
+                run = fb
+                break
+        rid = int(run["id"]) if run else 0
+        if rid:
+            _record_run_state(
+                rid,
+                job_id=job_id,
+                channel_id=channel_id,
+                video_url=url,
+                video_title=title,
+                attempt=1,
+                max_retries=1,
+                status=str(run.get("status") or "queued"),
+            )
+        log_fn(f"[Cloud] Dispatched '{_short_video_label(title)}' -> Run #{rid or '?'} (safe to close PC; stored 7d on GitHub)")
+        dispatched.append({"url": url, "title": title, "job_id": job_id, "run_id": rid})
+    return {"ok": True, "dispatched": len(dispatched), "runs": dispatched}
+
+
+def collect_pending_cloud_artifacts(
+    channel_id: str = "",
+    dest_dir_override: Optional[Path] = None,
+    force_fresh: bool = True,
+    logger_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Download & unzip all finished GitHub Actions clip artifacts that are still stored
+    on GitHub (not expired and not yet extracted locally). Marks matching queue items
+    in `yt-studio-bot/channel_queues.json` as `clipped` and deletes each GitHub artifact
+    only after clean extraction.
+    """
+    log_fn = logger_fn or (lambda msg: print(msg, flush=True))
+    cfg = load_cloud_config()
+    repo = str(cfg.get("repo", DEFAULT_REPO))
+    workflow = str(cfg.get("workflow", DEFAULT_WORKFLOW))
+    token = os.environ.get("GITHUB_TOKEN", "").strip() or str(cfg.get("github_token", "")).strip()
+    if not token:
+        raise RuntimeError("No GitHub token configured.")
+
+    cq_path = BASE_DIR.parent / "costome thumbnial" / "yt-studio-bot" / "channel_queues.json"
+    queues: Dict[str, Any] = {}
+    if cq_path.exists():
+        try:
+            queues = json.loads(cq_path.read_text(encoding="utf-8")).get("queues", {})
+        except Exception:
+            queues = {}
+
+    meta_map: Dict[int, Dict[str, Any]] = {}
+    if RUNS_STATE_FILE.exists():
+        try:
+            raw_runs = json.loads(RUNS_STATE_FILE.read_text(encoding="utf-8")).get("runs", {})
+            meta_map = {int(k): v for k, v in raw_runs.items() if str(k).isdigit() and isinstance(v, dict)}
+        except Exception:
+            meta_map = {}
+
+    recent_runs = _list_recent_runs(repo, workflow, token, per_page=50)
+    collected: list[Dict[str, Any]] = []
+    default_dest = resolve_local_output_dir(cfg)
+
+    for run in recent_runs:
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            continue
+        rid = int(run.get("id", 0) or 0)
+        if not rid:
+            continue
+        meta = meta_map.get(rid, {})
+        if int(meta.get("extracted", 0) or 0) > 0:
+            continue
+        r_ch = str(meta.get("channel_id") or "")
+        if channel_id and r_ch and r_ch != channel_id:
+            continue
+
+        # Check whether an unexpired artifact still exists on GitHub
+        try:
+            art_data = json.loads(
+                _gh_request(f"https://api.github.com/repos/{repo}/actions/runs/{rid}/artifacts", token).decode("utf-8")
+            )
+            artifacts = [
+                a for a in art_data.get("artifacts", [])
+                if not a.get("expired")
+                and (a.get("name") == ARTIFACT_NAME or str(a.get("name", "")).startswith(f"{ARTIFACT_NAME}-"))
+            ]
+        except Exception:
+            continue
+        if not artifacts:
+            continue
+
+        q_info = queues.get(r_ch) or (queues.get(channel_id) if channel_id else {}) or {}
+        out_dir = Path(dest_dir_override or q_info.get("output_folder") or default_dest).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art_name = str(artifacts[0].get("name") or "")
+        label = _short_video_label(str(meta.get("video_title") or art_name or f"Run #{rid}"))
+        log_fn(f"[Collect] Downloading stored artifact for '{label}' (Run #{rid}) -> {out_dir}")
+        try:
+            cnt = download_and_extract_artifact(repo, rid, token, out_dir, artifact_name=art_name, force_fresh=force_fresh)
+        except Exception as exc:
+            log_fn(f"[Collect] ERROR collecting Run #{rid}: {exc}")
+            collected.append({"run_id": rid, "ok": False, "extracted": 0, "error": str(exc)})
+            continue
+        if cnt > 0:
+            _record_run_state(rid, status="completed", conclusion="success", extracted=cnt, error_summary="")
+            v_url = str(meta.get("video_url") or "").strip()
+            if v_url and r_ch and cq_path.exists():
+                try:
+                    doc = json.loads(cq_path.read_text(encoding="utf-8"))
+                    for it in doc.get("queues", {}).get(r_ch, {}).get("items", []):
+                        if str(it.get("url", "")).strip() == v_url:
+                            it["status"] = "clipped"
+                    tmp = cq_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, cq_path)
+                except Exception:
+                    pass
+            log_fn(f"[Collect] OK — {cnt} file(s) extracted for '{label}' (Run #{rid})")
+            collected.append({"run_id": rid, "ok": True, "extracted": cnt, "title": label})
+
+    return {
+        "ok": True,
+        "collected": sum(1 for c in collected if c.get("ok")),
+        "failed": sum(1 for c in collected if not c.get("ok")),
+        "items": collected,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run MyCliper on GitHub Actions fast internet and auto-unzip clips.")
     parser.add_argument("--url", type=str, default="", help="Optional single YouTube URL")
@@ -1781,6 +2013,9 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Re-clip items even if already marked clipped")
     parser.add_argument("--output", type=str, default="", help="Override local unzip destination folder")
     parser.add_argument("--latest-only", action="store_true", help="Only download & unzip the latest completed run")
+    parser.add_argument("--run-id", type=int, default=0, help="Download & unzip a specific GitHub Actions run ID (fresh)")
+    parser.add_argument("--collect-pending", action="store_true", help="Download & unzip all finished clip artifacts still stored on GitHub")
+    parser.add_argument("--dispatch-only", action="store_true", help="Dispatch jobs to GitHub and exit immediately (clips stay stored 7d on GitHub)")
     parser.add_argument("--open-login", action="store_true", help="Open MyCliper YouTube login browser locally to refresh cookies.txt")
     parser.add_argument("--sync-cookies", action="store_true", help="Force-sync local cookies.txt to GitHub Actions secret YT_COOKIES_TXT")
     parser.add_argument("--push-template", action="store_true", help="Export & push portable cloud_clipper_config.json (+ cloud_assets/) to GitHub")
@@ -1816,6 +2051,21 @@ def main() -> None:
         ok = sync_cookies_to_github(cfg, force=True)
         sys.exit(0 if ok else 1)
 
+    if args.run_id:
+        cnt = download_and_extract_artifact(repo, int(args.run_id), token, dest_dir, force_fresh=True)
+        if cnt > 0:
+            _record_run_state(int(args.run_id), status="completed", conclusion="success", extracted=cnt, error_summary="")
+            print(f"[CloudRunner] DONE! Extracted {cnt} file(s) from Run #{args.run_id} -> {dest_dir}")
+            sys.exit(0)
+        print(f"[CloudRunner] No files extracted from Run #{args.run_id}.")
+        sys.exit(1)
+
+    if args.collect_pending:
+        out_ovr = Path(args.output).expanduser() if args.output else None
+        res = collect_pending_cloud_artifacts(channel_id=args.channel, dest_dir_override=out_ovr, force_fresh=True)
+        print(f"[CloudRunner] Collected {res['collected']} run(s), {res['failed']} failed.")
+        sys.exit(0 if res["failed"] == 0 else 1)
+
     if args.channel:
         cq_path = BASE_DIR.parent / "costome thumbnial" / "yt-studio-bot" / "channel_queues.json"
         if not cq_path.exists():
@@ -1833,6 +2083,14 @@ def main() -> None:
             and (args.force or str(it.get("status", "ready")).lower() != "clipped")
         ]
         target_dir = Path(args.output or q.get("output_folder") or dest_dir).expanduser()
+        if args.dispatch_only:
+            res = dispatch_cloud_videos_only(
+                items=pending,
+                channel_id=args.channel,
+                subfolder_per_video=bool(q.get("subfolder_per_video", False)),
+            )
+            print(f"[CloudRunner] Dispatched {res['dispatched']} video(s). Close your PC anytime; run --collect-pending later.")
+            sys.exit(0 if res.get("ok") else 1)
         res = dispatch_and_collect_cloud_videos(
             items=pending,
             dest_dir=target_dir,
